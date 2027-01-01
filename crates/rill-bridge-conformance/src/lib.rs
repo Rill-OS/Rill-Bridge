@@ -85,6 +85,7 @@ pub async fn run_conformance_suite(socket_path: &Path) -> Result<ConformanceRepo
                 max: PROTOCOL_VERSION_CURRENT,
             }),
             host_version: env!("CARGO_PKG_VERSION").to_owned(),
+            host_features: vec!["launch_plan".to_owned()],
         })
         .await
         .map_err(|e| format!("handshake failed: {e}"))?
@@ -107,6 +108,7 @@ pub async fn run_conformance_suite(socket_path: &Path) -> Result<ConformanceRepo
         .handshake(HandshakeRequest {
             host_protocol_range: Some(ProtocolRange { min: 99, max: 100 }),
             host_version: env!("CARGO_PKG_VERSION").to_owned(),
+            host_features: Vec::new(),
         })
         .await;
     let incompat_ok = matches!(
@@ -151,6 +153,10 @@ pub async fn run_conformance_suite(socket_path: &Path) -> Result<ConformanceRepo
         .await
         .map_err(|e| format!("launch RPC failed: {e}"))?
         .into_inner();
+    let plan_present = launch_resp
+        .plan
+        .as_ref()
+        .is_some_and(|p| !p.command.is_empty());
     let job_id = launch_resp
         .job
         .ok_or_else(|| "launch response missing job handle".to_owned())?
@@ -185,12 +191,13 @@ pub async fn run_conformance_suite(socket_path: &Path) -> Result<ConformanceRepo
     let session_present = sessions.iter().any(|s| s.session_id == session_id);
     checks.push(ConformanceCheckResult {
         name: "launch_streams_job_progress_and_tracks_session".to_owned(),
-        passed: monotonic
+        passed: plan_present
+            && monotonic
             && final_state == JobState::Succeeded as i32
             && last_progress == 100
             && session_present,
         detail: format!(
-            "final_state={final_state} progress={last_progress}% monotonic={monotonic} session_present={session_present}"
+            "plan_present={plan_present} final_state={final_state} progress={last_progress}% monotonic={monotonic} session_present={session_present}"
         ),
     });
 
@@ -243,14 +250,24 @@ pub async fn run_conformance_suite(socket_path: &Path) -> Result<ConformanceRepo
         ),
     });
 
-    // 6. Reattach recovers a host-owned session and Stop cleans it up.
+    // 6. Reattach verifies a live PID and Stop cleans it up (dead PID is refused).
     let reattach_id = "host-owned-session-42".to_owned();
+    let dead_reattach = core
+        .reattach(ReattachRequest {
+            session_id: "dead-session".to_owned(),
+            app_id: "dead-app".to_owned(),
+            unit_name: "rill-app-dead-session.scope".to_owned(),
+            pid: 999_999_999,
+        })
+        .await
+        .map_err(|e| format!("reattach(dead) RPC failed: {e}"))?
+        .into_inner();
     let reattach_resp = core
         .reattach(ReattachRequest {
             session_id: reattach_id.clone(),
             app_id: "reattached-app".to_owned(),
             unit_name: "rill-app-host-owned-session-42.scope".to_owned(),
-            pid: 12345,
+            pid: std::process::id(),
         })
         .await
         .map_err(|e| format!("reattach failed: {e}"))?
@@ -266,10 +283,10 @@ pub async fn run_conformance_suite(socket_path: &Path) -> Result<ConformanceRepo
         .into_inner();
     checks.push(ConformanceCheckResult {
         name: "reattach_recovers_session_and_stop_cleans_up".to_owned(),
-        passed: reattach_resp.attached && stop_resp.stopped,
+        passed: !dead_reattach.attached && reattach_resp.attached && stop_resp.stopped,
         detail: format!(
-            "attached={} stopped={}",
-            reattach_resp.attached, stop_resp.stopped
+            "dead_rejected={} attached={} stopped={}",
+            !dead_reattach.attached, reattach_resp.attached, stop_resp.stopped
         ),
     });
 

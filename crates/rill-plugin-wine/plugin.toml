@@ -1,0 +1,11 @@
+id = "wine"
+version = "0.1.0"
+display_name = "Rill Wine Plugin"
+description = "Out-of-process Wine runtime plugin returning declarative LaunchPlans and PE inspection."
+entrypoint = "bin/rill-plugin-wine"
+capabilities = ["core", "inspect"]
+permissions = ["network", "audio", "display_x11", "display_wayland", "systemd_scope"]
+
+[protocol]
+min = 1
+max = 1

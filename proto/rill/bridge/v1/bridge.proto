@@ -125,6 +125,7 @@ service RuntimeCore {
 message HandshakeRequest {
   ProtocolRange host_protocol_range = 1;
   string host_version = 2;
+  repeated string host_features = 3;
 }
 
 message HandshakeResponse {
@@ -133,6 +134,7 @@ message HandshakeResponse {
   uint32 negotiated_protocol_version = 3;
   repeated Capability capabilities = 4;
   repeated Permission permissions = 5;
+  repeated string protocol_features = 6;
 }
 
 message HealthRequest {}
@@ -142,6 +144,24 @@ message HealthResponse {
   string message = 2;
   uint32 active_sessions = 3;
   uint32 active_jobs = 4;
+}
+
+message LaunchPlanMount {
+  string host_path = 1;
+  string target_path = 2;
+  bool read_only = 3;
+}
+
+// Declarative execution plan returned by a plugin.
+// The plugin MUST NOT spawn the application directly; the host validates this
+// plan against approved permissions and launches the app in its own systemd scope.
+message LaunchPlan {
+  string command = 1;
+  repeated string args = 2;
+  map<string, string> env = 3;
+  string working_dir = 4;
+  repeated LaunchPlanMount mounts = 5;
+  repeated Permission requested_permissions = 6;
 }
 
 message LaunchRequest {
@@ -156,8 +176,9 @@ message LaunchRequest {
 }
 
 message LaunchResponse {
-  JobHandle job = 1;
-  SessionInfo session = 2;
+  LaunchPlan plan = 1;
+  JobHandle job = 2;
+  SessionInfo session = 3;
 }
 
 message StopRequest {

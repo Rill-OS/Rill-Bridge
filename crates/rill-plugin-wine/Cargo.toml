@@ -1,0 +1,24 @@
+[package]
+name = "rill-plugin-wine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Out-of-process gRPC-over-UDS Wine runtime plugin for Rill Bridge."
+
+[[bin]]
+name = "rill-plugin-wine"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+rill-bridge-api.workspace = true
+rill-bridge-proto.workspace = true
+rill-bridge-wine.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -52,13 +52,13 @@ max = 1
     );
 
     // First failure -> Degraded
-    assert!(supervisor.ensure_started(&id).await.is_err());
+    assert!(supervisor.ensure_started(&id, None).await.is_err());
     let s1 = supervisor.status(&id).await.unwrap();
     assert_eq!(s1.state, SupervisorState::Degraded);
     assert_eq!(s1.failure_count, 1);
 
     // Second failure -> Disabled (circuit breaker tripped)
-    assert!(supervisor.ensure_started(&id).await.is_err());
+    assert!(supervisor.ensure_started(&id, None).await.is_err());
     let s2 = supervisor.status(&id).await.unwrap();
     assert_eq!(s2.state, SupervisorState::Disabled);
     assert_eq!(s2.failure_count, 2);

@@ -9,6 +9,7 @@ members = [
     "crates/rill-bridge-cli",
     "crates/rill-bridge-conformance",
     "crates/rill-bridge-plugin-host",
+    "crates/rill-plugin-wine",
 ]
 
 [workspace.package]
@@ -40,6 +41,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 rill-bridge-api = { path = "crates/rill-bridge-api" }
+rill-bridge-plugin-host = { path = "crates/rill-bridge-plugin-host" }
 rill-bridge-proto = { path = "crates/rill-bridge-proto" }
 rill-bridge-registry = { path = "crates/rill-bridge-registry" }
 rill-bridge-wine = { path = "crates/rill-bridge-wine" }

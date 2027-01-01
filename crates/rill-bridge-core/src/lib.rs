@@ -10,11 +10,18 @@ use tracing::{info, warn};
 
 use rill_bridge_api::{
     AppId, AppState, ApplicationRecord, BridgeError, BridgePaths, BridgeResult, CheckStatus,
-    DoctorReport, ImportRequest, InspectionReport, LaunchOptions, LaunchResult, RemovalResult,
-    RemoveOptions, RuntimeAdapter, RuntimeAvailability, RuntimeCapabilities, RuntimeId,
-    derive_app_id_from_filename, ensure_within_managed_root, validate_non_empty_path,
+    DoctorReport, ImportRequest, InspectionReport, LaunchOptions, LaunchResult, PluginManifest,
+    RemovalResult, RemoveOptions, RuntimeAdapter, RuntimeAvailability, RuntimeCapabilities,
+    RuntimeId, SessionRecord, derive_app_id_from_filename, ensure_within_managed_root,
+    validate_non_empty_path,
 };
-use rill_bridge_registry::SqliteRegistry;
+use rill_bridge_plugin_host::{
+    BackoffPolicy, PluginSupervisor, connect_unix_socket, reattach_active_sessions, sha256_file,
+    spawn_launch_plan,
+};
+use rill_bridge_proto::v1::LaunchRequest as ProtoLaunchRequest;
+use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
+use rill_bridge_registry::{PluginApproval, SqliteRegistry};
 use rill_bridge_wine::{WineConfig, WineRuntime};
 
 /// Configuration for initializing [`BridgeService`].
@@ -390,6 +397,130 @@ impl BridgeService {
             .get(id)
             .cloned()
             .ok_or_else(|| BridgeError::RuntimeNotFound { id: id.clone() })
+    }
+
+    // -----------------------------------------------------------------------
+    // Plugin host integration (trust, supervised startup, LaunchPlan, reattach)
+    // -----------------------------------------------------------------------
+
+    /// Computes the SHA-256 digest of a plugin's entrypoint binary and persists explicit
+    /// permission approval in the SQLite registry.
+    pub fn approve_plugin(
+        &self,
+        manifest_path: &Path,
+        plugin_dir: &Path,
+    ) -> BridgeResult<PluginApproval> {
+        let manifest = PluginManifest::from_file(manifest_path)?;
+        let entrypoint = plugin_dir.join(&manifest.entrypoint);
+        let digest = sha256_file(&entrypoint)?;
+        let approval = PluginApproval {
+            plugin_id: manifest.id,
+            plugin_version: manifest.version,
+            approved_sha256: Some(digest),
+            approved_permissions: manifest.permissions,
+            approved_at: Utc::now(),
+        };
+        self.registry.set_plugin_approval(&approval)?;
+        Ok(approval)
+    }
+
+    /// Loads stored approval metadata for a plugin.
+    pub fn plugin_approval(&self, id: &RuntimeId) -> BridgeResult<Option<PluginApproval>> {
+        self.registry.get_plugin_approval(id)
+    }
+
+    /// Lists active host-tracked sessions for a plugin runtime.
+    pub fn active_sessions(&self, runtime_id: &RuntimeId) -> BridgeResult<Vec<SessionRecord>> {
+        self.registry.list_active_sessions_for_runtime(runtime_id)
+    }
+
+    /// Persists a host-owned session record into SQLite.
+    pub fn record_session(&self, session: &SessionRecord) -> BridgeResult<()> {
+        self.registry.upsert_session(session)
+    }
+
+    /// Creates a [`PluginSupervisor`] rooted under this service's managed `state_dir`.
+    pub fn plugin_supervisor(&self, policy: BackoffPolicy) -> BridgeResult<PluginSupervisor> {
+        PluginSupervisor::new(self.paths.state_dir.join("plugins"), policy)
+    }
+
+    /// Launches an app through a supervised plugin using the declarative `LaunchPlan`
+    /// contract:
+    /// 1. Validates manifest without executing the plugin
+    /// 2. Checks stored trust approval & SHA-256 inside `PluginSupervisor::ensure_started`
+    /// 3. Asks the plugin for a `LaunchPlan` over gRPC-over-UDS
+    /// 4. Spawns the app **on the host** (detached process group / systemd scope)
+    /// 5. Persists the real host PID in SQLite so `kill -9 <plugin>` cannot kill the app
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_via_plugin(
+        &self,
+        supervisor: &PluginSupervisor,
+        manifest_path: &Path,
+        plugin_dir: &Path,
+        session_id: &str,
+        app_id: &AppId,
+        executable_path: &Path,
+        args: &[String],
+        use_systemd_scope: bool,
+    ) -> BridgeResult<SessionRecord> {
+        let manifest = PluginManifest::from_file(manifest_path)?;
+        let runtime_id = manifest.id.clone();
+        supervisor.register_manifest(manifest, plugin_dir)?;
+
+        let approval = self.registry.get_plugin_approval(&runtime_id)?;
+        let socket = supervisor
+            .ensure_started(&runtime_id, approval.as_ref())
+            .await?;
+
+        let channel =
+            connect_unix_socket(&socket)
+                .await
+                .map_err(|e| BridgeError::RuntimeUnavailable {
+                    id: runtime_id.clone(),
+                    reason: e,
+                })?;
+        let mut client = RuntimeCoreClient::new(channel);
+        let resp = client
+            .launch(ProtoLaunchRequest {
+                session_id: session_id.to_owned(),
+                app_id: app_id.as_str().to_owned(),
+                executable_path: executable_path.to_string_lossy().into_owned(),
+                runtime_env_path: String::new(),
+                args: args.to_vec(),
+                env: Default::default(),
+                working_dir: String::new(),
+                deadline_unix_ms: 0,
+            })
+            .await
+            .map_err(|status| BridgeError::LaunchFailed {
+                app_id: app_id.clone(),
+                message: format!("plugin Launch RPC failed: {status}"),
+                stderr: None,
+            })?
+            .into_inner();
+
+        let plan = resp.plan.ok_or_else(|| BridgeError::Internal {
+            message: format!("plugin '{runtime_id}' LaunchResponse did not include a LaunchPlan"),
+        })?;
+
+        let session = spawn_launch_plan(&plan, session_id, app_id, &runtime_id, use_systemd_scope)?;
+        self.registry.upsert_session(&session)?;
+        Ok(session)
+    }
+
+    /// Replays all active host-tracked sessions from SQLite to a restarted plugin.
+    pub async fn reattach_plugin_sessions(
+        &self,
+        socket_path: &Path,
+        runtime_id: &RuntimeId,
+    ) -> BridgeResult<Vec<rill_bridge_plugin_host::ReattachOutcome>> {
+        let active = self.registry.list_active_sessions_for_runtime(runtime_id)?;
+        reattach_active_sessions(socket_path, &active)
+            .await
+            .map_err(|e| BridgeError::RuntimeUnavailable {
+                id: runtime_id.clone(),
+                reason: e,
+            })
     }
 }
 

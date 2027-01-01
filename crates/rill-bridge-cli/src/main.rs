@@ -118,6 +118,66 @@ enum Commands {
         #[arg(long)]
         purge_data: bool,
     },
+
+    /// Manage out-of-process runtime plugins (manifest inspection, trust approval, launch)
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCommands,
+    },
+
+    /// List active host-tracked sessions for a runtime plugin
+    Sessions {
+        /// Runtime plugin identifier (e.g. reference, wine)
+        runtime: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginCommands {
+    /// Inspect and validate a plugin manifest without executing the plugin
+    Inspect {
+        /// Path to plugin.toml
+        manifest: PathBuf,
+    },
+
+    /// Compute SHA-256 and approve a plugin's requested permissions in SQLite
+    Approve {
+        /// Path to plugin.toml
+        manifest: PathBuf,
+
+        /// Plugin root directory containing the relative entrypoint
+        #[arg(long)]
+        plugin_dir: PathBuf,
+    },
+
+    /// Launch an executable via an approved plugin's declarative LaunchPlan
+    Launch {
+        /// Path to plugin.toml
+        manifest: PathBuf,
+
+        /// Plugin root directory containing the relative entrypoint
+        #[arg(long)]
+        plugin_dir: PathBuf,
+
+        /// Application ID to record on the session
+        #[arg(long)]
+        app_id: String,
+
+        /// Session ID to record in SQLite
+        #[arg(long)]
+        session_id: String,
+
+        /// Executable command/path to pass to the plugin
+        executable: PathBuf,
+
+        /// Extra arguments forwarded to the application
+        #[arg(last = true)]
+        args: Vec<String>,
+
+        /// Disable bubblewrap sandbox wrapping (debugging/tests only)
+        #[arg(long)]
+        no_sandbox: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -473,6 +533,127 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                 }
                 for warn in &result.warnings {
                     println!("warning: {warn}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Plugin { action } => match action {
+            PluginCommands::Inspect { manifest } => {
+                let parsed = rill_bridge_api::PluginManifest::from_file(manifest)?;
+                if cli.json {
+                    print_json(&parsed)?;
+                } else {
+                    println!("Plugin:     {} v{}", parsed.id, parsed.version);
+                    println!("Entrypoint: {}", parsed.entrypoint.display());
+                    println!(
+                        "Protocol:   [{}, {}]",
+                        parsed.protocol.min, parsed.protocol.max
+                    );
+                    println!(
+                        "Caps:       {}",
+                        parsed
+                            .capabilities
+                            .iter()
+                            .map(|c| c.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    println!(
+                        "Perms:      {}",
+                        parsed
+                            .permissions
+                            .iter()
+                            .map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            PluginCommands::Approve {
+                manifest,
+                plugin_dir,
+            } => {
+                let approval = service.approve_plugin(manifest, plugin_dir)?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "plugin_id": approval.plugin_id,
+                        "plugin_version": approval.plugin_version,
+                        "approved_sha256": approval.approved_sha256,
+                        "approved_permissions": approval.approved_permissions,
+                        "approved_at": approval.approved_at,
+                    }))?;
+                } else {
+                    println!(
+                        "Approved plugin '{}' v{} (sha256: {})",
+                        approval.plugin_id,
+                        approval.plugin_version,
+                        approval.approved_sha256.as_deref().unwrap_or("-")
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            PluginCommands::Launch {
+                manifest,
+                plugin_dir,
+                app_id,
+                session_id,
+                executable,
+                args,
+                no_sandbox,
+            } => {
+                let app_id = AppId::parse(app_id)?;
+                let mut policy = rill_bridge_plugin_host::BackoffPolicy::default();
+                if *no_sandbox {
+                    policy.sandbox_mode = rill_bridge_plugin_host::SandboxMode::Disabled;
+                }
+                let supervisor = service.plugin_supervisor(policy)?;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| BridgeError::Internal {
+                        message: format!("failed to start Tokio runtime: {e}"),
+                    })?;
+                let session = rt.block_on(service.launch_via_plugin(
+                    &supervisor,
+                    manifest,
+                    plugin_dir,
+                    session_id,
+                    &app_id,
+                    executable,
+                    args,
+                    false,
+                ))?;
+                if cli.json {
+                    print_json(&session)?;
+                } else {
+                    println!(
+                        "Launched '{}' via plugin '{}' (session={}, pid={:?}, unit={})",
+                        session.app_id,
+                        session.runtime_id,
+                        session.session_id,
+                        session.pid,
+                        session.unit_name
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+
+        Commands::Sessions { runtime } => {
+            let rt_id = RuntimeId::parse(runtime)?;
+            let sessions = service.active_sessions(&rt_id)?;
+            if cli.json {
+                print_json(&sessions)?;
+            } else if sessions.is_empty() {
+                println!("No active sessions for runtime '{rt_id}'.");
+            } else {
+                for s in sessions {
+                    println!(
+                        "{}  app={}  pid={:?}  state={:?}  unit={}",
+                        s.session_id, s.app_id, s.pid, s.state, s.unit_name
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)

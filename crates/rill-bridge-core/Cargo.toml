@@ -10,8 +10,11 @@ description = "Runtime orchestration and application lifecycle management for Ri
 [dependencies]
 chrono.workspace = true
 rill-bridge-api.workspace = true
+rill-bridge-plugin-host.workspace = true
+rill-bridge-proto.workspace = true
 rill-bridge-registry.workspace = true
 rill-bridge-wine.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

@@ -1,28 +1,20 @@
-//! Public gRPC/Protobuf contracts and protocol version negotiation for Rill Bridge.
+//! Public gRPC/Protobuf contract and protocol version negotiation for Rill Bridge.
 //!
-//! Sources of truth:
-//! - `proto/rill/bridge/v1/bridge.proto` (previous supported version)
-//! - `proto/rill/bridge/v2/bridge.proto` (current version with feature negotiation)
-//!
-//! The host supports `[PROTOCOL_VERSION_MIN_SUPPORTED, PROTOCOL_VERSION_CURRENT]`,
-//! i.e. both the current and previous major protocol versions.
+//! Source of truth: `proto/rill/bridge/v1/bridge.proto`.
+//! Plugins return a declarative [`v1::LaunchPlan`] instead of spawning applications
+//! directly; the host validates the plan and launches the application in its own
+//! systemd user scope so plugin crashes never kill running apps.
 
 /// Latest protocol version implemented by this host.
-pub const PROTOCOL_VERSION_CURRENT: u32 = 2;
+pub const PROTOCOL_VERSION_CURRENT: u32 = 1;
 
-/// Oldest protocol version still supported by this host (current - 1).
+/// Oldest protocol version still supported by this host.
 pub const PROTOCOL_VERSION_MIN_SUPPORTED: u32 = 1;
 
 /// Generated gRPC client/server code and messages for `rill.bridge.v1`.
 #[allow(clippy::result_large_err)]
 pub mod v1 {
     tonic::include_proto!("rill.bridge.v1");
-}
-
-/// Generated gRPC client/server code and messages for `rill.bridge.v2`.
-#[allow(clippy::result_large_err)]
-pub mod v2 {
-    tonic::include_proto!("rill.bridge.v2");
 }
 
 /// Negotiates the highest mutually supported protocol version between host and plugin.
@@ -63,53 +55,51 @@ mod tests {
     use prost::Message;
 
     #[test]
-    fn host_supports_current_v2_and_previous_v1_only() {
+    fn negotiates_overlapping_ranges() {
         assert_eq!(negotiate_with_host(1, 1), Some(1));
-        assert_eq!(negotiate_with_host(1, 2), Some(2));
-        assert_eq!(negotiate_with_host(2, 3), Some(2));
-        assert_eq!(negotiate_with_host(3, 4), None);
+        assert_eq!(negotiate_with_host(1, 2), Some(1));
+        assert_eq!(negotiate_with_host(2, 3), None);
         assert_eq!(negotiate_with_host(0, 0), None);
+        assert_eq!(negotiate_protocol_version(1, 2, 1, 2), Some(2));
     }
 
     #[test]
-    fn v1_handshake_response_roundtrips_through_prost() {
+    fn v1_handshake_response_roundtrips_with_protocol_features() {
         let original = v1::HandshakeResponse {
             plugin_id: "wine".to_owned(),
             plugin_version: "0.1.0".to_owned(),
             negotiated_protocol_version: 1,
-            capabilities: vec![
-                v1::Capability::Core as i32,
-                v1::Capability::Inspect as i32,
-                v1::Capability::Install as i32,
-            ],
-            permissions: vec![
-                v1::Permission::Network as i32,
-                v1::Permission::DisplayWayland as i32,
-            ],
+            capabilities: vec![v1::Capability::Core as i32, v1::Capability::Inspect as i32],
+            permissions: vec![v1::Permission::Network as i32],
+            protocol_features: vec!["launch_plan".to_owned()],
         };
 
         let encoded = original.encode_to_vec();
         let decoded = v1::HandshakeResponse::decode(encoded.as_slice()).expect("decode failed");
         assert_eq!(decoded.plugin_id, "wine");
-        assert_eq!(decoded.negotiated_protocol_version, 1);
-        assert_eq!(decoded.capabilities.len(), 3);
-        assert_eq!(decoded.permissions.len(), 2);
+        assert_eq!(decoded.protocol_features, vec!["launch_plan"]);
     }
 
     #[test]
-    fn v2_handshake_response_roundtrips_with_protocol_features() {
-        let original = v2::HandshakeResponse {
-            plugin_id: "windows-vm".to_owned(),
-            plugin_version: "0.2.0".to_owned(),
-            negotiated_protocol_version: 2,
-            capabilities: vec!["core".to_owned(), "snapshots".to_owned()],
-            permissions: vec!["systemd_scope".to_owned()],
-            protocol_features: vec!["job_logs_structured".to_owned()],
+    fn launch_plan_roundtrips_through_prost() {
+        let plan = v1::LaunchPlan {
+            command: "/usr/bin/wine".to_owned(),
+            args: vec!["/tmp/app.exe".to_owned()],
+            env: [("WINEPREFIX".to_owned(), "/tmp/prefix".to_owned())]
+                .into_iter()
+                .collect(),
+            working_dir: "/tmp".to_owned(),
+            mounts: vec![v1::LaunchPlanMount {
+                host_path: "/tmp/prefix".to_owned(),
+                target_path: "/tmp/prefix".to_owned(),
+                read_only: false,
+            }],
+            requested_permissions: vec![v1::Permission::DisplayWayland as i32],
         };
 
-        let encoded = original.encode_to_vec();
-        let decoded = v2::HandshakeResponse::decode(encoded.as_slice()).expect("decode failed");
-        assert_eq!(decoded.negotiated_protocol_version, 2);
-        assert_eq!(decoded.protocol_features, vec!["job_logs_structured"]);
+        let decoded = v1::LaunchPlan::decode(plan.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.command, "/usr/bin/wine");
+        assert_eq!(decoded.args, vec!["/tmp/app.exe"]);
+        assert_eq!(decoded.mounts.len(), 1);
     }
 }

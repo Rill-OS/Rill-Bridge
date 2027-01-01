@@ -6,10 +6,12 @@
 //! sessions from SQLite via `RuntimeCore::Reattach`.
 
 use std::path::Path;
+use std::process::{Command, Stdio};
 
-use rill_bridge_api::SessionRecord;
-use rill_bridge_proto::v1::ReattachRequest;
+use chrono::Utc;
+use rill_bridge_api::{AppId, BridgeError, BridgeResult, RuntimeId, SessionRecord, SessionState};
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
+use rill_bridge_proto::v1::{LaunchPlan, ReattachRequest};
 
 use crate::supervisor::connect_unix_socket;
 
@@ -52,6 +54,86 @@ pub fn systemd_run_available() -> bool {
         return false;
     };
     std::env::split_paths(&path_var).any(|dir| dir.join("systemd-run").is_file())
+}
+
+/// Validates a plugin-provided [`LaunchPlan`] and spawns the application **on the host**
+/// inside its own detached process group (or `systemd-run --user --scope` when preferred
+/// and available) so killing the plugin process cannot kill the running app.
+pub fn spawn_launch_plan(
+    plan: &LaunchPlan,
+    session_id: &str,
+    app_id: &AppId,
+    runtime_id: &RuntimeId,
+    use_systemd_scope: bool,
+) -> BridgeResult<SessionRecord> {
+    if plan.command.trim().is_empty() {
+        return Err(BridgeError::Internal {
+            message: "plugin returned a LaunchPlan with an empty command".to_owned(),
+        });
+    }
+
+    let unit_name = unit_name_for_session(session_id);
+    let mut cmd = if use_systemd_scope && systemd_run_available() {
+        let mut c = Command::new("systemd-run");
+        c.args(build_systemd_scope_args(
+            &unit_name,
+            Path::new(&plan.command),
+            &plan.args,
+        ));
+        c
+    } else {
+        let mut c = Command::new(&plan.command);
+        c.args(&plan.args);
+        c
+    };
+
+    cmd.envs(&plan.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if !plan.working_dir.trim().is_empty() {
+        cmd.current_dir(&plan.working_dir);
+    }
+
+    // Put the app in its own process group so signals sent to the host or plugin
+    // do not propagate to the running application.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let child = cmd.spawn().map_err(|e| BridgeError::LaunchFailed {
+        app_id: app_id.clone(),
+        message: format!(
+            "failed to spawn app from LaunchPlan '{}': {e}",
+            plan.command
+        ),
+        stderr: None,
+    })?;
+
+    let pid = child.id();
+    // Intentionally leak the Child handle so dropping it never kills or blocks on the app;
+    // the host owns app lifetime via the session registry and PID/scope unit.
+    std::mem::forget(child);
+
+    Ok(SessionRecord {
+        session_id: session_id.to_owned(),
+        app_id: app_id.clone(),
+        runtime_id: runtime_id.clone(),
+        unit_name,
+        pid: Some(pid),
+        state: SessionState::Running,
+        started_at: Utc::now(),
+        ended_at: None,
+        exit_code: None,
+    })
+}
+
+/// Returns `true` when the given host PID is currently alive in `/proc`.
+pub fn is_pid_alive(pid: u32) -> bool {
+    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Summary of reattaching a single host-owned session to a restarted plugin.

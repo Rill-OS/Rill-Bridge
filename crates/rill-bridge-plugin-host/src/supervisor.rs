@@ -1,9 +1,11 @@
-//! Lazy plugin supervisor with health checks, exponential backoff, and circuit breaker.
+//! Lazy plugin supervisor with trust verification, per-plugin socket isolation,
+//! drained stderr logging, optional `bwrap` sandboxing, health checks, exponential
+//! backoff, and circuit breaker.
 //!
 //! Each plugin owns its own async mutex so a slow or hung plugin cannot block RPCs or
 //! lifecycle operations for other plugins.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
@@ -20,12 +23,16 @@ use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 use tracing::{info, warn};
 
-use rill_bridge_api::{BridgeError, BridgeResult, PluginManifest, RuntimeId};
+use rill_bridge_api::{BridgeError, BridgeResult, PluginManifest, PluginPermission, RuntimeId};
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
 use rill_bridge_proto::v1::{
     Capability, HandshakeRequest, HealthRequest, ProtocolRange as ProtoProtocolRange,
 };
 use rill_bridge_proto::{PROTOCOL_VERSION_CURRENT, PROTOCOL_VERSION_MIN_SUPPORTED};
+use rill_bridge_registry::PluginApproval;
+
+use crate::sandbox::{build_bwrap_args, bwrap_available};
+use crate::trust::{TrustViolation, verify_plugin_trust};
 
 /// Supervisor lifecycle state for a single plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +45,18 @@ pub enum SupervisorState {
     Disabled,
 }
 
-/// Exponential backoff and circuit-breaker policy for plugin restarts.
+/// Controls whether plugins are spawned inside `bwrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    /// Fail closed if `bwrap` is unavailable.
+    Required,
+    /// Use `bwrap` when available on the host; otherwise spawn directly with a warning.
+    IfAvailable,
+    /// Disable `bwrap` wrapping (intended only for controlled unit tests).
+    Disabled,
+}
+
+/// Exponential backoff, circuit-breaker, trust, and sandbox policy for the supervisor.
 #[derive(Debug, Clone)]
 pub struct BackoffPolicy {
     pub base_delay: Duration,
@@ -46,6 +64,11 @@ pub struct BackoffPolicy {
     pub max_failures: u32,
     pub failure_window: Duration,
     pub startup_timeout: Duration,
+    /// When `true` (default), `ensure_started` verifies SHA-256 and permission approval
+    /// before executing any plugin binary.
+    pub enforce_trust: bool,
+    /// Controls `bwrap` sandboxing on the single plugin spawn path.
+    pub sandbox_mode: SandboxMode,
 }
 
 impl Default for BackoffPolicy {
@@ -56,6 +79,8 @@ impl Default for BackoffPolicy {
             max_failures: 3,
             failure_window: Duration::from_secs(60),
             startup_timeout: Duration::from_secs(5),
+            enforce_trust: true,
+            sandbox_mode: SandboxMode::IfAvailable,
         }
     }
 }
@@ -87,7 +112,9 @@ pub struct PluginStatus {
 
 struct ManagedPlugin {
     manifest: PluginManifest,
+    plugin_dir: PathBuf,
     entrypoint: PathBuf,
+    socket_dir: PathBuf,
     socket_path: PathBuf,
     state: SupervisorState,
     child: Option<Child>,
@@ -142,8 +169,8 @@ impl ManagedPlugin {
     }
 }
 
-/// Manages lazy startup, health probes, restarts with backoff, and circuit breaking
-/// across multiple out-of-process gRPC runtime plugins.
+/// Manages lazy startup, trust checks, isolated socket directories, sandboxing,
+/// drained stderr logging, health probes, and circuit breaking for plugins.
 pub struct PluginSupervisor {
     runtime_dir: PathBuf,
     policy: BackoffPolicy,
@@ -173,6 +200,9 @@ impl PluginSupervisor {
     }
 
     /// Registers a plugin from its validated manifest **without** starting its process.
+    ///
+    /// Allocates a dedicated per-plugin socket directory (`<runtime_dir>/<id>/plugin.sock`)
+    /// so no sandboxed plugin can touch or impersonate another plugin's socket.
     pub fn register_manifest(
         &self,
         manifest: PluginManifest,
@@ -180,12 +210,15 @@ impl PluginSupervisor {
     ) -> BridgeResult<()> {
         manifest.validate()?;
         let entrypoint = plugin_dir.join(&manifest.entrypoint);
-        let socket_path = self.runtime_dir.join(format!("{}.sock", manifest.id));
+        let socket_dir = self.runtime_dir.join(manifest.id.as_str());
+        let socket_path = socket_dir.join("plugin.sock");
 
         let managed = ManagedPlugin {
             state: SupervisorState::Stopped,
             manifest: manifest.clone(),
+            plugin_dir: plugin_dir.to_path_buf(),
             entrypoint,
+            socket_dir,
             socket_path,
             child: None,
             negotiated_protocol_version: None,
@@ -219,9 +252,18 @@ impl PluginSupervisor {
         out
     }
 
-    /// Lazily starts a plugin if stopped/degraded, waits for its Unix socket, and verifies
-    /// its gRPC handshake. Returns the socket path when ready.
-    pub async fn ensure_started(&self, id: &RuntimeId) -> BridgeResult<PathBuf> {
+    /// Single enforceable spawn path:
+    /// 1. Check circuit breaker & liveness
+    /// 2. Verify SHA-256 hash & explicit permission approval (when `enforce_trust` is true)
+    /// 3. Create isolated per-plugin socket directory (`0700`)
+    /// 4. Spawn directly or inside `bwrap` according to `sandbox_mode`
+    /// 5. Drain stderr in a background task so pipe buffers never deadlock
+    /// 6. Wait for socket readiness and perform gRPC `Handshake`
+    pub async fn ensure_started(
+        &self,
+        id: &RuntimeId,
+        approval: Option<&PluginApproval>,
+    ) -> BridgeResult<PathBuf> {
         let handle = self.plugin_handle(id)?;
         let mut guard = handle.lock().await;
 
@@ -242,9 +284,6 @@ impl PluginSupervisor {
         }
 
         guard.state = SupervisorState::Starting;
-        if guard.socket_path.exists() {
-            let _ = fs::remove_file(&guard.socket_path);
-        }
 
         if !guard.entrypoint.is_file() {
             let err = format!(
@@ -258,9 +297,94 @@ impl PluginSupervisor {
             });
         }
 
-        let child = match Command::new(&guard.entrypoint)
-            .arg("--socket")
-            .arg(&guard.socket_path)
+        // Step 2: Trust check (fail closed before spawning anything).
+        let approved_permissions: BTreeSet<PluginPermission> = if self.policy.enforce_trust {
+            match verify_plugin_trust(&guard.manifest, &guard.entrypoint, approval)? {
+                Ok(verified) => verified.approved_permissions,
+                Err(violation) => {
+                    let err = format_trust_violation(id, &violation);
+                    guard.record_failure(&self.policy, err.clone());
+                    return Err(BridgeError::RuntimeUnavailable {
+                        id: id.clone(),
+                        reason: err,
+                    });
+                }
+            }
+        } else {
+            approval
+                .map(|a| a.approved_permissions.clone())
+                .unwrap_or_else(|| guard.manifest.permissions.clone())
+        };
+
+        // Step 3: Isolated per-plugin socket directory (mode 0700).
+        fs::create_dir_all(&guard.socket_dir).map_err(|e| {
+            BridgeError::io(
+                format!("creating plugin socket dir {}", guard.socket_dir.display()),
+                e,
+            )
+        })?;
+        fs::set_permissions(&guard.socket_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            BridgeError::io(
+                format!("setting permissions on {}", guard.socket_dir.display()),
+                e,
+            )
+        })?;
+        if guard.socket_path.exists() {
+            let _ = fs::remove_file(&guard.socket_path);
+        }
+
+        // Step 4: Single spawn path with optional/required bubblewrap sandboxing.
+        let mut cmd = match self.policy.sandbox_mode {
+            SandboxMode::Required => {
+                if !bwrap_available() {
+                    let err =
+                        "bwrap is required by sandbox policy but was not found on PATH".to_owned();
+                    guard.record_failure(&self.policy, err.clone());
+                    return Err(BridgeError::RuntimeUnavailable {
+                        id: id.clone(),
+                        reason: err,
+                    });
+                }
+                let args = build_bwrap_args(
+                    &guard.entrypoint,
+                    &guard.socket_path,
+                    &guard.plugin_dir,
+                    &approved_permissions,
+                    std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                );
+                let mut c = Command::new("bwrap");
+                c.args(args);
+                c
+            }
+            SandboxMode::IfAvailable if bwrap_available() => {
+                let args = build_bwrap_args(
+                    &guard.entrypoint,
+                    &guard.socket_path,
+                    &guard.plugin_dir,
+                    &approved_permissions,
+                    std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                );
+                let mut c = Command::new("bwrap");
+                c.args(args);
+                c
+            }
+            SandboxMode::IfAvailable => {
+                warn!(
+                    plugin = %id,
+                    "bwrap not found on PATH; spawning plugin without bubblewrap sandbox"
+                );
+                let mut c = Command::new(&guard.entrypoint);
+                c.arg("--socket").arg(&guard.socket_path);
+                c
+            }
+            SandboxMode::Disabled => {
+                let mut c = Command::new(&guard.entrypoint);
+                c.arg("--socket").arg(&guard.socket_path);
+                c
+            }
+        };
+
+        let mut child = match cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -277,9 +401,21 @@ impl PluginSupervisor {
                 });
             }
         };
+
+        // Step 5: Always drain plugin stderr so chatty plugins can never block on a full pipe.
+        if let Some(stderr) = child.stderr.take() {
+            let log_id = id.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    warn!(plugin = %log_id, stream = "stderr", "{line}");
+                }
+            });
+        }
+
         guard.child = Some(child);
 
-        // Wait for socket to appear and exit early if the process crashes during startup.
+        // Step 6: Wait for socket and perform gRPC handshake.
         let start = Instant::now();
         while start.elapsed() < self.policy.startup_timeout {
             if !guard.is_child_alive() {
@@ -430,6 +566,34 @@ impl PluginSupervisor {
     }
 }
 
+fn format_trust_violation(id: &RuntimeId, violation: &TrustViolation) -> String {
+    match violation {
+        TrustViolation::MissingApproval {
+            requested_permissions,
+        } => {
+            let perms: Vec<_> = requested_permissions.iter().map(|p| p.as_str()).collect();
+            format!(
+                "plugin '{id}' has not been approved (requests permissions: [{}])",
+                perms.join(", ")
+            )
+        }
+        TrustViolation::HashMismatch {
+            source,
+            expected,
+            actual,
+        } => format!(
+            "plugin '{id}' SHA-256 mismatch against {source}: expected {expected}, got {actual}"
+        ),
+        TrustViolation::UnapprovedPermissions { missing } => {
+            let perms: Vec<_> = missing.iter().map(|p| p.as_str()).collect();
+            format!(
+                "plugin '{id}' requests unapproved permissions: [{}]",
+                perms.join(", ")
+            )
+        }
+    }
+}
+
 /// Connects a `tonic` gRPC channel over a Unix domain socket.
 pub async fn connect_unix_socket(socket_path: &Path) -> Result<Channel, String> {
     let path = socket_path.to_path_buf();
@@ -457,6 +621,7 @@ async fn perform_handshake(socket_path: &Path) -> Result<u32, String> {
                 max: PROTOCOL_VERSION_CURRENT,
             }),
             host_version: env!("CARGO_PKG_VERSION").to_owned(),
+            host_features: vec!["launch_plan".to_owned()],
         })
         .await
         .map_err(|e| format!("handshake RPC failed: {e}"))?

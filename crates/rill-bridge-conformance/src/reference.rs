@@ -30,9 +30,9 @@ use rill_bridge_proto::v1::runtime_core_server::{RuntimeCore, RuntimeCoreServer}
 use rill_bridge_proto::v1::{
     CancelJobRequest, CancelJobResponse, Capability, GetJobRequest, HandshakeRequest,
     HandshakeResponse, HealthRequest, HealthResponse, JobEvent, JobHandle, JobInfo, JobState,
-    LaunchRequest, LaunchResponse, ListSessionsRequest, ListSessionsResponse, LogLevel, Permission,
-    ReattachRequest, ReattachResponse, SessionInfo, SessionState, StopRequest, StopResponse,
-    WatchJobRequest,
+    LaunchPlan, LaunchRequest, LaunchResponse, ListSessionsRequest, ListSessionsResponse, LogLevel,
+    Permission, ReattachRequest, ReattachResponse, SessionInfo, SessionState, StopRequest,
+    StopResponse, WatchJobRequest,
 };
 
 pub const REFERENCE_PLUGIN_ID: &str = "reference";
@@ -141,6 +141,7 @@ impl RuntimeCore for ReferencePlugin {
             negotiated_protocol_version: negotiated,
             capabilities: vec![Capability::Core as i32],
             permissions: vec![Permission::SystemdScope as i32],
+            protocol_features: vec!["launch_plan".to_owned()],
         }))
     }
 
@@ -318,7 +319,17 @@ impl RuntimeCore for ReferencePlugin {
             );
         });
 
+        let plan = LaunchPlan {
+            command: req.executable_path.clone(),
+            args: req.args.clone(),
+            env: req.env.clone(),
+            working_dir: req.working_dir.clone(),
+            mounts: Vec::new(),
+            requested_permissions: vec![Permission::SystemdScope as i32],
+        };
+
         Ok(Response::new(LaunchResponse {
+            plan: Some(plan),
             job: Some(JobHandle {
                 job_id,
                 state: JobState::Queued as i32,
@@ -367,6 +378,16 @@ impl RuntimeCore for ReferencePlugin {
             return Err(Status::invalid_argument(
                 "session_id and app_id are required",
             ));
+        }
+
+        // Verify the reported host PID exists in /proc rather than blindly claiming attached.
+        let pid_alive = req.pid > 0 && Path::new(&format!("/proc/{}", req.pid)).exists();
+        if !pid_alive {
+            return Ok(Response::new(ReattachResponse {
+                attached: false,
+                session: None,
+                message: format!("pid {} is not alive; cannot reattach", req.pid),
+            }));
         }
 
         let session = SessionInfo {
