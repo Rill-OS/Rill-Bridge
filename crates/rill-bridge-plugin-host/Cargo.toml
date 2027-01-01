@@ -12,7 +12,9 @@ chrono.workspace = true
 hyper-util.workspace = true
 rill-bridge-api.workspace = true
 rill-bridge-proto.workspace = true
+rill-bridge-registry.workspace = true
 serde.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
@@ -21,5 +23,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 rill-bridge-conformance = { path = "../rill-bridge-conformance" }
-rill-bridge-registry.workspace = true
 tempfile.workspace = true
