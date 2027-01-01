@@ -643,6 +643,9 @@ impl BridgeService {
             sandbox_mode,
         )?;
         self.registry.upsert_session(&session)?;
+        let _ = self
+            .registry
+            .update_state(app_id, AppState::Ready, Some(&host_prefix_dir));
         let _ = self.registry.update_last_launched(app_id, Utc::now());
         Ok(session)
     }
