@@ -1252,12 +1252,14 @@ impl BridgeHost for BridgeDaemon {
             });
         }
 
-        // Attach Unified Application Filesystem v1 mounts (Local/Roaming AppData, cache, and any granted user://).
-        let appfs_paths = {
+        // Attach Unified Application Filesystem v1 mounts (Local/Roaming AppData, cache, and persisted granted user://).
+        let (appfs_paths, grants) = {
             let svc = self.inner.service.lock().expect("service mutex poisoned");
-            svc.paths().clone()
+            let g = svc
+                .appfs_grant_set_for_app(&app_id)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            (svc.paths().clone(), g)
         };
-        let grants = rill_appfs::GrantSet::default();
         if let Ok(appfs_mounts) = rill_bridge_core::prepare_appfs_host_mounts(
             &app_id,
             &app.runtime_id,

@@ -495,6 +495,47 @@ impl BridgeService {
                 })?;
                 removed_paths.push(checked);
             }
+
+            // Safely purge native XDG AppData/config/cache dirs (never touches personal user:// dirs).
+            if let Ok(appfs_id) = rill_appfs::AppId::parse(id.as_str()) {
+                let data_home = self.paths.data_dir.parent().unwrap_or(&self.paths.data_dir);
+                let config_home = self
+                    .paths
+                    .config_dir
+                    .parent()
+                    .unwrap_or(&self.paths.config_dir);
+                let cache_home = self
+                    .paths
+                    .cache_dir
+                    .parent()
+                    .unwrap_or(&self.paths.cache_dir);
+                if let Ok(layout) = rill_appfs::resolve_app_layout(
+                    &appfs_id,
+                    app.runtime_id.as_str(),
+                    data_home,
+                    config_home,
+                    cache_home,
+                ) {
+                    let plan = layout.uninstall_plan(true, true);
+                    for p in plan.remove_paths {
+                        // Only purge managed rill-apps dirs here (install/compat handled above).
+                        if p.starts_with(data_home.join("rill-apps"))
+                            || p.starts_with(config_home.join("rill-apps"))
+                            || p.starts_with(cache_home.join("rill-apps"))
+                        {
+                            if p.exists() {
+                                fs::remove_dir_all(&p).map_err(|e| {
+                                    BridgeError::io(
+                                        format!("removing appfs dir {}", p.display()),
+                                        e,
+                                    )
+                                })?;
+                                removed_paths.push(p);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let removed_record = self.registry.delete(id)?;
@@ -506,6 +547,41 @@ impl BridgeService {
             removed_paths,
             warnings,
         })
+    }
+
+    /// Lists active AppFS folder grants for `app_id`.
+    pub fn list_appfs_folder_grants(
+        &self,
+        app_id: &AppId,
+    ) -> BridgeResult<Vec<(String, bool, String, String)>> {
+        self.registry.list_appfs_folder_grants(app_id)
+    }
+
+    /// Persists a folder-specific AppFS read-only or read-write grant for `app_id`.
+    pub fn set_appfs_folder_grant(
+        &self,
+        app_id: &AppId,
+        logical_root: rill_appfs::LogicalRoot,
+        read_only: bool,
+        granted_by: &str,
+    ) -> BridgeResult<()> {
+        self.registry
+            .set_appfs_folder_grant(app_id, logical_root, read_only, granted_by)
+    }
+
+    /// Revokes a folder-specific AppFS grant for `app_id`.
+    pub fn revoke_appfs_folder_grant(
+        &self,
+        app_id: &AppId,
+        logical_root: rill_appfs::LogicalRoot,
+    ) -> BridgeResult<usize> {
+        self.registry
+            .revoke_appfs_folder_grant(app_id, logical_root)
+    }
+
+    /// Resolves persisted active AppFS folder grants for `app_id` into a [`rill_appfs::GrantSet`].
+    pub fn appfs_grant_set_for_app(&self, app_id: &AppId) -> BridgeResult<rill_appfs::GrantSet> {
+        self.registry.appfs_grant_set_for_app(app_id)
     }
 
     fn runtime(&self, id: &RuntimeId) -> BridgeResult<Arc<dyn RuntimeAdapter>> {
@@ -829,8 +905,8 @@ impl BridgeService {
             });
         }
 
-        // Attach Unified Application Filesystem v1 mounts (Local/Roaming AppData, cache, and any granted user://).
-        let grants = rill_appfs::GrantSet::default();
+        // Attach Unified Application Filesystem v1 mounts (Local/Roaming AppData, cache, and persisted granted user://).
+        let grants = self.registry.appfs_grant_set_for_app(app_id)?;
         if let Ok(appfs_mounts) =
             prepare_appfs_host_mounts(app_id, &runtime_id, &self.paths, &grants)
         {

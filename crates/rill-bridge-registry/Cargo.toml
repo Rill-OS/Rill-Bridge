@@ -9,6 +9,7 @@ description = "Persistent SQLite application registry with schema migrations for
 
 [dependencies]
 chrono.workspace = true
+rill-appfs = { git = "https://github.com/Rill-OS/Rill-Wine.git", rev = "f0faaa58183259416b09595db31a32c454f2294f" }
 rill-bridge-api.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true

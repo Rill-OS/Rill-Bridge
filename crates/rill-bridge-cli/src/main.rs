@@ -168,6 +168,12 @@ enum Commands {
         action: PermissionCommands,
     },
 
+    /// Grant, revoke, or inspect persisted Unified AppFS folder grants for an application
+    Appfs {
+        #[command(subcommand)]
+        action: AppfsCommands,
+    },
+
     /// List active host-tracked sessions (optionally filtered by runtime)
     Sessions {
         /// Optional runtime plugin identifier (e.g. reference, wine)
@@ -249,6 +255,30 @@ enum PluginCommands {
         /// Opt out of bubblewrap sandbox wrapping
         #[arg(long)]
         no_sandbox: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AppfsCommands {
+    /// Grant read-only or read-write access to a personal user:// folder (e.g. documents, downloads)
+    Grant {
+        id: String,
+        folder: String,
+        /// Grant read-only access (default when neither --ro nor --rw is passed)
+        #[arg(long, conflicts_with = "rw")]
+        ro: bool,
+        /// Grant read-write access
+        #[arg(long, conflicts_with = "ro")]
+        rw: bool,
+    },
+    /// Revoke a previously granted personal user:// folder (takes effect on next launch)
+    Revoke {
+        id: String,
+        folder: String,
+    },
+    /// List active AppFS folder grants for an application
+    List {
+        id: String,
     },
 }
 
@@ -1034,6 +1064,91 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                         "{}  runtime={}  app={}  pid={:?}  state={:?}  unit={}",
                         s.session_id, s.runtime_id, s.app_id, s.pid, s.state, s.unit_name
                     );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Appfs { action } => {
+            let service = build_service(&cli)?;
+            match action {
+                AppfsCommands::Grant { id, folder, ro: _, rw } => {
+                    let app_id = AppId::parse(id)?;
+                    let root = rill_appfs::LogicalRoot::parse_user_root(&folder).ok_or_else(
+                        || BridgeError::InvalidAppId {
+                            value: folder.clone(),
+                            reason: "expected documents, downloads, desktop, pictures, videos, or music".to_owned(),
+                        },
+                    )?;
+                    let read_only = !rw;
+                    service.set_appfs_folder_grant(&app_id, root, read_only, "cli")?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "app_id": app_id.as_str(),
+                                "logical_root": root.uri(),
+                                "read_only": read_only,
+                                "status": "granted",
+                            })
+                        );
+                    } else {
+                        println!(
+                            "Granted {} ({}) to '{}'",
+                            root.uri(),
+                            if read_only { "read-only" } else { "read-write" },
+                            app_id
+                        );
+                    }
+                }
+                AppfsCommands::Revoke { id, folder } => {
+                    let app_id = AppId::parse(id)?;
+                    let root = rill_appfs::LogicalRoot::parse_user_root(&folder).ok_or_else(
+                        || BridgeError::InvalidAppId {
+                            value: folder.clone(),
+                            reason: "expected documents, downloads, desktop, pictures, videos, or music".to_owned(),
+                        },
+                    )?;
+                    let count = service.revoke_appfs_folder_grant(&app_id, root)?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "app_id": app_id.as_str(),
+                                "logical_root": root.uri(),
+                                "revoked": count,
+                            })
+                        );
+                    } else {
+                        println!("Revoked {} from '{}' ({count} grant(s))", root.uri(), app_id);
+                    }
+                }
+                AppfsCommands::List { id } => {
+                    let app_id = AppId::parse(id)?;
+                    let grants = service.list_appfs_folder_grants(&app_id)?;
+                    if cli.json {
+                        let items: Vec<_> = grants
+                            .into_iter()
+                            .map(|(root, read_only, by, at)| {
+                                serde_json::json!({
+                                    "logical_root": root,
+                                    "read_only": read_only,
+                                    "granted_by": by,
+                                    "granted_at": at,
+                                })
+                            })
+                            .collect();
+                        println!("{}", serde_json::json!({ "app_id": app_id.as_str(), "grants": items }));
+                    } else if grants.is_empty() {
+                        println!("No active AppFS folder grants for '{app_id}'.");
+                    } else {
+                        for (root, read_only, by, at) in grants {
+                            println!(
+                                "{root}  {}  (by {by} at {at})",
+                                if read_only { "ro" } else { "rw" }
+                            );
+                        }
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)

@@ -916,6 +916,125 @@ ON CONFLICT(app_id) DO UPDATE SET
         })?;
         Ok(count)
     }
+
+    /// Persists a folder-specific AppFS read-only or read-write grant for `app_id`.
+    /// Only valid `user://` logical roots are accepted (never unrestricted `$HOME`).
+    pub fn set_appfs_folder_grant(
+        &self,
+        app_id: &AppId,
+        logical_root: rill_appfs::LogicalRoot,
+        read_only: bool,
+        granted_by: &str,
+    ) -> BridgeResult<()> {
+        if !logical_root.is_user_root() {
+            return Err(BridgeError::RegistryError {
+                message: format!(
+                    "only user:// logical roots may be granted per-app, got '{}'",
+                    logical_root.uri()
+                ),
+            });
+        }
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO appfs_folder_grants \
+                 (app_id, logical_root, read_only, granted_by, granted_at, revoked_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL) \
+                 ON CONFLICT(app_id, logical_root) DO UPDATE SET \
+                 read_only = excluded.read_only, \
+                 granted_by = excluded.granted_by, \
+                 granted_at = excluded.granted_at, \
+                 revoked_at = NULL",
+                params![
+                    app_id.as_str(),
+                    logical_root.uri(),
+                    i64::from(read_only),
+                    granted_by,
+                    now
+                ],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!(
+                    "failed to persist appfs grant '{}' for '{app_id}': {e}",
+                    logical_root.uri()
+                ),
+            })?;
+        Ok(())
+    }
+
+    /// Revokes a folder-specific AppFS grant for `app_id`. Takes effect on next launch.
+    pub fn revoke_appfs_folder_grant(
+        &self,
+        app_id: &AppId,
+        logical_root: rill_appfs::LogicalRoot,
+    ) -> BridgeResult<usize> {
+        let now = Utc::now().to_rfc3339();
+        let count = self
+            .conn
+            .execute(
+                "UPDATE appfs_folder_grants SET revoked_at = ?1 \
+                 WHERE app_id = ?2 AND logical_root = ?3 AND revoked_at IS NULL",
+                params![now, app_id.as_str(), logical_root.uri()],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!(
+                    "failed to revoke appfs grant '{}' for '{app_id}': {e}",
+                    logical_root.uri()
+                ),
+            })?;
+        Ok(count)
+    }
+
+    /// Lists active (non-revoked) AppFS folder grants for `app_id`.
+    pub fn list_appfs_folder_grants(
+        &self,
+        app_id: &AppId,
+    ) -> BridgeResult<Vec<(String, bool, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT logical_root, read_only, granted_by, granted_at \
+                 FROM appfs_folder_grants \
+                 WHERE app_id = ?1 AND revoked_at IS NULL \
+                 ORDER BY logical_root ASC",
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to prepare appfs_folder_grants query: {e}"),
+            })?;
+        let rows = stmt
+            .query_map(params![app_id.as_str()], |row| {
+                let root: String = row.get(0)?;
+                let ro: i64 = row.get(1)?;
+                let by: String = row.get(2)?;
+                let at: String = row.get(3)?;
+                Ok((root, ro != 0, by, at))
+            })
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to query appfs_folder_grants for '{app_id}': {e}"),
+            })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to decode appfs_folder_grants row: {e}"),
+            })?);
+        }
+        Ok(out)
+    }
+
+    /// Resolves persisted active AppFS folder grants for `app_id` into a [`rill_appfs::GrantSet`].
+    pub fn appfs_grant_set_for_app(&self, app_id: &AppId) -> BridgeResult<rill_appfs::GrantSet> {
+        let mut set = rill_appfs::GrantSet::default();
+        for (raw_root, read_only, _, _) in self.list_appfs_folder_grants(app_id)? {
+            if let Some(root) = rill_appfs::LogicalRoot::parse_user_root(&raw_root) {
+                if read_only {
+                    set.grant_ro(root);
+                } else {
+                    set.grant_rw(root);
+                }
+            }
+        }
+        Ok(set)
+    }
 }
 
 fn row_to_permission_request(
@@ -1214,7 +1333,25 @@ mod tests {
         assert_eq!(reg.list().unwrap().len(), 1);
         let check = reg.health_check();
         assert_eq!(check.status, rill_bridge_api::CheckStatus::Pass);
-        assert!(check.message.contains("schema v6"));
+        assert!(check.message.contains("schema v7"));
+
+        let app_id = AppId::parse("docs-test").unwrap();
+        reg.set_appfs_folder_grant(&app_id, rill_appfs::LogicalRoot::UserDocuments, false, "test")
+            .unwrap();
+        reg.set_appfs_folder_grant(&app_id, rill_appfs::LogicalRoot::UserDownloads, true, "test")
+            .unwrap();
+        let set = reg.appfs_grant_set_for_app(&app_id).unwrap();
+        assert_eq!(set.access_for(rill_appfs::LogicalRoot::UserDocuments), Some(false));
+        assert_eq!(set.access_for(rill_appfs::LogicalRoot::UserDownloads), Some(true));
+        assert_eq!(set.access_for(rill_appfs::LogicalRoot::UserPictures), None);
+        assert_eq!(
+            reg.revoke_appfs_folder_grant(&app_id, rill_appfs::LogicalRoot::UserDocuments)
+                .unwrap(),
+            1
+        );
+        let set2 = reg.appfs_grant_set_for_app(&app_id).unwrap();
+        assert_eq!(set2.access_for(rill_appfs::LogicalRoot::UserDocuments), None);
+        assert_eq!(set2.access_for(rill_appfs::LogicalRoot::UserDownloads), Some(true));
     }
 
     #[test]

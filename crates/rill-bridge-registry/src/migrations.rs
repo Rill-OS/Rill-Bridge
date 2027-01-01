@@ -137,6 +137,22 @@ CREATE TABLE IF NOT EXISTS permission_grants (
 CREATE INDEX IF NOT EXISTS idx_permission_grants_app ON permission_grants(app_id, permission, revoked_at);
 "#,
     },
+    Migration {
+        version: 7,
+        name: "appfs_folder_grants",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS appfs_folder_grants (
+    app_id TEXT NOT NULL,
+    logical_root TEXT NOT NULL,
+    read_only INTEGER NOT NULL,
+    granted_by TEXT NOT NULL,
+    granted_at TEXT NOT NULL,
+    revoked_at TEXT,
+    PRIMARY KEY (app_id, logical_root)
+);
+CREATE INDEX IF NOT EXISTS idx_appfs_folder_grants_active ON appfs_folder_grants(app_id, revoked_at);
+"#,
+    },
 ];
 
 /// Applies all pending schema migrations in version order inside transactions.
