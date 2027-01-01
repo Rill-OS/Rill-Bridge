@@ -1,0 +1,21 @@
+[package]
+name = "rill-bridge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Developer CLI for testing and operating Rill Bridge."
+
+[[bin]]
+name = "rill-bridge"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+rill-bridge-api.workspace = true
+rill-bridge-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

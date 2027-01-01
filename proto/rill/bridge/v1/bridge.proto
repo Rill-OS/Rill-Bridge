@@ -1,0 +1,383 @@
+syntax = "proto3";
+
+package rill.bridge.v1;
+
+// ---------------------------------------------------------------------------
+// Common enums & shared types
+// ---------------------------------------------------------------------------
+
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_CORE = 1;
+  CAPABILITY_INSPECT = 2;
+  CAPABILITY_INSTALL = 3;
+  CAPABILITY_SNAPSHOTS = 4;
+  CAPABILITY_WINDOW_INTEGRATION = 5;
+  CAPABILITY_FILE_SHARING = 6;
+}
+
+enum Permission {
+  PERMISSION_UNSPECIFIED = 0;
+  PERMISSION_NETWORK = 1;
+  PERMISSION_GPU = 2;
+  PERMISSION_AUDIO = 3;
+  PERMISSION_HOME_READ = 4;
+  PERMISSION_HOME_WRITE = 5;
+  PERMISSION_DISPLAY_X11 = 6;
+  PERMISSION_DISPLAY_WAYLAND = 7;
+  PERMISSION_USB = 8;
+  PERMISSION_SYSTEMD_SCOPE = 9;
+}
+
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  SESSION_STATE_STARTING = 1;
+  SESSION_STATE_RUNNING = 2;
+  SESSION_STATE_STOPPING = 3;
+  SESSION_STATE_STOPPED = 4;
+  SESSION_STATE_FAILED = 5;
+  SESSION_STATE_DETACHED = 6;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_QUEUED = 1;
+  JOB_STATE_RUNNING = 2;
+  JOB_STATE_SUCCEEDED = 3;
+  JOB_STATE_FAILED = 4;
+  JOB_STATE_CANCELLED = 5;
+  JOB_STATE_DEADLINE_EXCEEDED = 6;
+}
+
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_TRACE = 1;
+  LOG_LEVEL_DEBUG = 2;
+  LOG_LEVEL_INFO = 3;
+  LOG_LEVEL_WARN = 4;
+  LOG_LEVEL_ERROR = 5;
+}
+
+message ErrorDetail {
+  string code = 1;
+  string message = 2;
+  string hint = 3;
+}
+
+message ProtocolRange {
+  uint32 min = 1;
+  uint32 max = 2;
+}
+
+message SessionInfo {
+  string session_id = 1;
+  string app_id = 2;
+  string runtime_id = 3;
+  string unit_name = 4;
+  uint32 pid = 5;
+  SessionState state = 6;
+  int64 started_at_unix_ms = 7;
+  int64 ended_at_unix_ms = 8;
+  int32 exit_code = 9;
+  bool has_exit_code = 10;
+}
+
+message JobHandle {
+  string job_id = 1;
+  JobState state = 2;
+}
+
+message JobInfo {
+  string job_id = 1;
+  string operation = 2;
+  JobState state = 3;
+  uint32 progress_percent = 4;
+  string message = 5;
+  ErrorDetail error = 6;
+  int64 created_at_unix_ms = 7;
+  int64 updated_at_unix_ms = 8;
+  int64 deadline_unix_ms = 9;
+}
+
+message JobEvent {
+  string job_id = 1;
+  JobState state = 2;
+  uint32 progress_percent = 3;
+  LogLevel log_level = 4;
+  string message = 5;
+  int64 timestamp_unix_ms = 6;
+  ErrorDetail error = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Core service (REQUIRED by every plugin)
+// ---------------------------------------------------------------------------
+
+service RuntimeCore {
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc Launch(LaunchRequest) returns (LaunchResponse);
+  rpc Stop(StopRequest) returns (StopResponse);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc Reattach(ReattachRequest) returns (ReattachResponse);
+}
+
+message HandshakeRequest {
+  ProtocolRange host_protocol_range = 1;
+  string host_version = 2;
+}
+
+message HandshakeResponse {
+  string plugin_id = 1;
+  string plugin_version = 2;
+  uint32 negotiated_protocol_version = 3;
+  repeated Capability capabilities = 4;
+  repeated Permission permissions = 5;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool healthy = 1;
+  string message = 2;
+  uint32 active_sessions = 3;
+  uint32 active_jobs = 4;
+}
+
+message LaunchRequest {
+  string session_id = 1;
+  string app_id = 2;
+  string executable_path = 3;
+  string runtime_env_path = 4;
+  repeated string args = 5;
+  map<string, string> env = 6;
+  string working_dir = 7;
+  int64 deadline_unix_ms = 8;
+}
+
+message LaunchResponse {
+  JobHandle job = 1;
+  SessionInfo session = 2;
+}
+
+message StopRequest {
+  string session_id = 1;
+  bool force = 2;
+  uint32 grace_timeout_ms = 3;
+}
+
+message StopResponse {
+  bool stopped = 1;
+  SessionInfo session = 2;
+}
+
+message ListSessionsRequest {}
+
+message ListSessionsResponse {
+  repeated SessionInfo sessions = 1;
+}
+
+message ReattachRequest {
+  string session_id = 1;
+  string app_id = 2;
+  string unit_name = 3;
+  uint32 pid = 4;
+}
+
+message ReattachResponse {
+  bool attached = 1;
+  SessionInfo session = 2;
+  string message = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Long-running job management (REQUIRED for async operations)
+// ---------------------------------------------------------------------------
+
+service JobService {
+  rpc GetJob(GetJobRequest) returns (JobInfo);
+  rpc WatchJob(WatchJobRequest) returns (stream JobEvent);
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
+}
+
+message GetJobRequest {
+  string job_id = 1;
+}
+
+message WatchJobRequest {
+  string job_id = 1;
+}
+
+message CancelJobRequest {
+  string job_id = 1;
+  string reason = 2;
+}
+
+message CancelJobResponse {
+  bool cancellation_requested = 1;
+  JobState current_state = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Optional capability services
+// ---------------------------------------------------------------------------
+
+service InspectorService {
+  rpc Inspect(InspectRequest) returns (InspectResponse);
+}
+
+message InspectRequest {
+  string path = 1;
+}
+
+message InspectResponse {
+  string kind = 1;
+  string architecture = 2;
+  string suggested_id = 3;
+  string suggested_name = 4;
+  uint64 file_size = 5;
+  string subsystem = 6;
+  bool is_dll = 7;
+  bool is_64bit = 8;
+  map<string, string> details = 9;
+  repeated string warnings = 10;
+}
+
+service InstallerService {
+  rpc Install(InstallRequest) returns (JobHandle);
+  rpc Uninstall(UninstallRequest) returns (JobHandle);
+}
+
+message InstallRequest {
+  string app_id = 1;
+  string source_path = 2;
+  string managed_dir = 3;
+  string runtime_env_path = 4;
+  int64 deadline_unix_ms = 5;
+}
+
+message UninstallRequest {
+  string app_id = 1;
+  string managed_dir = 2;
+  string runtime_env_path = 3;
+  bool purge_data = 4;
+}
+
+service SnapshotService {
+  rpc CreateSnapshot(CreateSnapshotRequest) returns (JobHandle);
+  rpc RestoreSnapshot(RestoreSnapshotRequest) returns (JobHandle);
+  rpc DeleteSnapshot(DeleteSnapshotRequest) returns (DeleteSnapshotResponse);
+  rpc ListSnapshots(ListSnapshotsRequest) returns (ListSnapshotsResponse);
+}
+
+message SnapshotInfo {
+  string snapshot_id = 1;
+  string app_id = 2;
+  string label = 3;
+  int64 created_at_unix_ms = 4;
+  uint64 size_bytes = 5;
+}
+
+message CreateSnapshotRequest {
+  string app_id = 1;
+  string label = 2;
+  int64 deadline_unix_ms = 3;
+}
+
+message RestoreSnapshotRequest {
+  string app_id = 1;
+  string snapshot_id = 2;
+  int64 deadline_unix_ms = 3;
+}
+
+message DeleteSnapshotRequest {
+  string app_id = 1;
+  string snapshot_id = 2;
+}
+
+message DeleteSnapshotResponse {
+  bool deleted = 1;
+}
+
+message ListSnapshotsRequest {
+  string app_id = 1;
+}
+
+message ListSnapshotsResponse {
+  repeated SnapshotInfo snapshots = 1;
+}
+
+service WindowIntegrationService {
+  rpc RegisterDesktopEntry(RegisterDesktopEntryRequest) returns (RegisterDesktopEntryResponse);
+  rpc UnregisterDesktopEntry(UnregisterDesktopEntryRequest) returns (UnregisterDesktopEntryResponse);
+  rpc FocusWindow(FocusWindowRequest) returns (FocusWindowResponse);
+}
+
+message RegisterDesktopEntryRequest {
+  string app_id = 1;
+  string display_name = 2;
+  string icon_path = 3;
+}
+
+message RegisterDesktopEntryResponse {
+  bool registered = 1;
+  string entry_path = 2;
+}
+
+message UnregisterDesktopEntryRequest {
+  string app_id = 1;
+}
+
+message UnregisterDesktopEntryResponse {
+  bool removed = 1;
+}
+
+message FocusWindowRequest {
+  string session_id = 1;
+}
+
+message FocusWindowResponse {
+  bool focused = 1;
+}
+
+service FileSharingService {
+  rpc MountShare(MountShareRequest) returns (MountShareResponse);
+  rpc UnmountShare(UnmountShareRequest) returns (UnmountShareResponse);
+  rpc ListShares(ListSharesRequest) returns (ListSharesResponse);
+}
+
+message ShareInfo {
+  string share_id = 1;
+  string app_id = 2;
+  string host_path = 3;
+  string guest_path = 4;
+  bool read_only = 5;
+}
+
+message MountShareRequest {
+  string app_id = 1;
+  string host_path = 2;
+  string guest_path = 3;
+  bool read_only = 4;
+}
+
+message MountShareResponse {
+  ShareInfo share = 1;
+}
+
+message UnmountShareRequest {
+  string app_id = 1;
+  string share_id = 2;
+}
+
+message UnmountShareResponse {
+  bool unmounted = 1;
+}
+
+message ListSharesRequest {
+  string app_id = 1;
+}
+
+message ListSharesResponse {
+  repeated ShareInfo shares = 1;
+}

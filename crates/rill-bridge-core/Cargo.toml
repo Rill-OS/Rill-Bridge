@@ -1,0 +1,18 @@
+[package]
+name = "rill-bridge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Runtime orchestration and application lifecycle management for Rill Bridge."
+
+[dependencies]
+chrono.workspace = true
+rill-bridge-api.workspace = true
+rill-bridge-registry.workspace = true
+rill-bridge-wine.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

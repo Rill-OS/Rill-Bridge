@@ -1,0 +1,15 @@
+[package]
+name = "rill-bridge-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Public gRPC/Protobuf contract and protocol version negotiation for Rill Bridge plugins."
+
+[dependencies]
+prost.workspace = true
+tonic.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true

@@ -1,0 +1,585 @@
+//! Runtime orchestration and application lifecycle management for Rill Bridge.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use tracing::{info, warn};
+
+use rill_bridge_api::{
+    AppId, AppState, ApplicationRecord, BridgeError, BridgePaths, BridgeResult, CheckStatus,
+    DoctorReport, ImportRequest, InspectionReport, LaunchOptions, LaunchResult, RemovalResult,
+    RemoveOptions, RuntimeAdapter, RuntimeAvailability, RuntimeCapabilities, RuntimeId,
+    derive_app_id_from_filename, ensure_within_managed_root, validate_non_empty_path,
+};
+use rill_bridge_registry::SqliteRegistry;
+use rill_bridge_wine::{WineConfig, WineRuntime};
+
+/// Configuration for initializing [`BridgeService`].
+#[derive(Debug, Clone)]
+pub struct BridgeConfig {
+    pub paths: BridgePaths,
+    pub wine_runner: Option<PathBuf>,
+}
+
+impl BridgeConfig {
+    pub fn from_xdg() -> BridgeResult<Self> {
+        Ok(Self {
+            paths: BridgePaths::from_xdg()?,
+            wine_runner: None,
+        })
+    }
+
+    pub fn from_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            paths: BridgePaths::from_data_dir(data_dir),
+            wine_runner: None,
+        }
+    }
+
+    pub fn with_wine_runner(mut self, runner: impl Into<PathBuf>) -> Self {
+        self.wine_runner = Some(runner.into());
+        self
+    }
+}
+
+/// Core orchestration service for Rill Bridge.
+///
+/// Designed so both the developer CLI and a future per-user daemon/IPC service
+/// can share the exact same lifecycle API.
+pub struct BridgeService {
+    paths: BridgePaths,
+    registry: SqliteRegistry,
+    runtimes: BTreeMap<RuntimeId, Arc<dyn RuntimeAdapter>>,
+}
+
+impl BridgeService {
+    /// Opens the persistent SQLite registry and registers default runtime adapters (Wine).
+    pub fn open(config: BridgeConfig) -> BridgeResult<Self> {
+        config.paths.ensure_dirs()?;
+        let registry = SqliteRegistry::open(&config.paths.registry_db)?;
+
+        let wine_root = config.paths.runtime_root(&RuntimeId::wine());
+        let mut wine_cfg = WineConfig::new(wine_root);
+        if let Some(runner) = config.wine_runner {
+            wine_cfg = wine_cfg.with_runner_path(runner);
+        }
+
+        let wine: Arc<dyn RuntimeAdapter> = Arc::new(WineRuntime::new(wine_cfg));
+        let mut runtimes = BTreeMap::new();
+        runtimes.insert(wine.id().clone(), wine);
+
+        Ok(Self {
+            paths: config.paths,
+            registry,
+            runtimes,
+        })
+    }
+
+    /// Creates a service with custom registry and runtime adapters (useful for tests
+    /// and future extension).
+    pub fn new(
+        paths: BridgePaths,
+        registry: SqliteRegistry,
+        adapters: Vec<Arc<dyn RuntimeAdapter>>,
+    ) -> Self {
+        let mut runtimes = BTreeMap::new();
+        for adapter in adapters {
+            runtimes.insert(adapter.id().clone(), adapter);
+        }
+        Self {
+            paths,
+            registry,
+            runtimes,
+        }
+    }
+
+    /// Returns the resolved XDG/managed paths for this service.
+    pub fn paths(&self) -> &BridgePaths {
+        &self.paths
+    }
+
+    /// Runs diagnostics across directories, SQLite registry, and all registered runtimes.
+    pub fn doctor(&self) -> DoctorReport {
+        let registry_check = self.registry.health_check();
+        let runtimes: Vec<_> = self.runtimes.values().map(|r| r.diagnostics()).collect();
+        let healthy =
+            registry_check.status != CheckStatus::Fail && runtimes.iter().all(|rt| rt.healthy);
+
+        DoctorReport {
+            healthy,
+            directories: self.paths.to_info(),
+            registry_check,
+            runtimes,
+        }
+    }
+
+    /// Lists availability information for all registered runtime adapters.
+    pub fn runtimes(&self) -> Vec<RuntimeAvailability> {
+        self.runtimes.values().map(|r| r.availability()).collect()
+    }
+
+    /// Returns capability metadata for a specific runtime adapter.
+    pub fn runtime_capabilities(&self, id: &RuntimeId) -> BridgeResult<RuntimeCapabilities> {
+        Ok(self.runtime(id)?.capabilities())
+    }
+
+    /// Inspects an executable or package artifact using the matching runtime adapter.
+    pub fn inspect(&self, path: &Path) -> BridgeResult<InspectionReport> {
+        validate_non_empty_path(path)?;
+        if !path.exists() {
+            return Err(BridgeError::InvalidPath {
+                path: path.to_path_buf(),
+                reason: "file does not exist".to_owned(),
+            });
+        }
+
+        let adapter = self
+            .runtimes
+            .values()
+            .find(|r| r.can_inspect(path))
+            .ok_or_else(|| BridgeError::UnsupportedExecutable {
+                path: path.to_path_buf(),
+                reason: "no registered runtime recognizes this executable format".to_owned(),
+            })?;
+
+        adapter.inspect(path)
+    }
+
+    /// Imports, validates, registers, and optionally prepares the runtime environment
+    /// for a portable application.
+    pub fn import(&self, request: ImportRequest) -> BridgeResult<ApplicationRecord> {
+        validate_non_empty_path(&request.source_path)?;
+        let source =
+            fs::canonicalize(&request.source_path).map_err(|e| BridgeError::InvalidPath {
+                path: request.source_path.clone(),
+                reason: format!("cannot resolve source path: {e}"),
+            })?;
+        if !source.is_file() {
+            return Err(BridgeError::InvalidPath {
+                path: source,
+                reason: "source path is not a regular file".to_owned(),
+            });
+        }
+
+        let app_id = match request.id {
+            Some(id) => id,
+            None => AppId::parse(derive_app_id_from_filename(&source))?,
+        };
+
+        if self.registry.exists(&app_id)? {
+            return Err(BridgeError::AppAlreadyExists { id: app_id });
+        }
+
+        let (adapter, inspection) = match &request.runtime_id {
+            Some(rt_id) => {
+                let adapter = self.runtime(rt_id)?;
+                let report = adapter.inspect(&source)?;
+                (adapter, report)
+            }
+            None => {
+                let adapter = self
+                    .runtimes
+                    .values()
+                    .find(|r| r.can_inspect(&source))
+                    .ok_or_else(|| BridgeError::UnsupportedExecutable {
+                        path: source.clone(),
+                        reason: "no registered runtime recognizes this executable format"
+                            .to_owned(),
+                    })?;
+                let report = adapter.inspect(&source)?;
+                (adapter.clone(), report)
+            }
+        };
+
+        let availability = adapter.availability();
+        if request.prepare_env && !availability.available {
+            return Err(BridgeError::RuntimeUnavailable {
+                id: adapter.id().clone(),
+                reason: availability
+                    .reason
+                    .unwrap_or_else(|| "runtime is not available on this host".to_owned()),
+            });
+        }
+
+        self.paths.ensure_dirs()?;
+        let managed_dir = self.paths.apps_dir.join(app_id.as_str());
+        let checked_managed_dir = ensure_within_managed_root(&managed_dir, &self.paths.apps_dir)?;
+
+        let exe_path = if request.copy_to_managed {
+            fs::create_dir_all(&checked_managed_dir).map_err(|e| {
+                BridgeError::io(
+                    format!("creating managed app dir {}", checked_managed_dir.display()),
+                    e,
+                )
+            })?;
+            let filename = source.file_name().ok_or_else(|| BridgeError::InvalidPath {
+                path: source.clone(),
+                reason: "source path has no filename".to_owned(),
+            })?;
+            let dest = checked_managed_dir.join(filename);
+            fs::copy(&source, &dest).map_err(|e| {
+                BridgeError::io(
+                    format!("copying {} to {}", source.display(), dest.display()),
+                    e,
+                )
+            })?;
+            dest
+        } else {
+            source.clone()
+        };
+
+        let now = Utc::now();
+        let name = request
+            .name
+            .or(inspection.suggested_name)
+            .unwrap_or_else(|| app_id.as_str().to_owned());
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("kind".to_owned(), inspection.kind.to_string());
+        if let Some(subsystem) = inspection.subsystem {
+            metadata.insert("subsystem".to_owned(), subsystem);
+        }
+        metadata.insert(
+            "managed_copy".to_owned(),
+            request.copy_to_managed.to_string(),
+        );
+
+        let mut record = ApplicationRecord {
+            id: app_id.clone(),
+            name,
+            version: request.version,
+            executable_path: exe_path,
+            original_path: Some(source),
+            managed_dir: checked_managed_dir.clone(),
+            runtime_env_path: None,
+            architecture: inspection.architecture,
+            runtime_id: adapter.id().clone(),
+            runtime_version: availability.version,
+            state: AppState::Registered,
+            created_at: now,
+            updated_at: now,
+            last_launched_at: None,
+            metadata,
+        };
+
+        if let Err(err) = adapter.prepare_registration(&record) {
+            if request.copy_to_managed && checked_managed_dir.exists() {
+                let _ = fs::remove_dir_all(&checked_managed_dir);
+            }
+            return Err(err);
+        }
+
+        self.registry.insert(&record)?;
+        info!(app_id = %record.id, runtime = %record.runtime_id, "registered application");
+
+        if request.prepare_env {
+            let _ = self
+                .registry
+                .update_state(&record.id, AppState::Preparing, None);
+            match adapter.prepare_environment(&record) {
+                Ok(env_path) => {
+                    record.runtime_env_path = Some(env_path.clone());
+                    record.state = AppState::Ready;
+                    record.updated_at = Utc::now();
+                    self.registry
+                        .update_state(&record.id, AppState::Ready, Some(&env_path))?;
+                }
+                Err(err) => {
+                    warn!(app_id = %record.id, error = %err, "failed to prepare runtime environment");
+                    let _ = self
+                        .registry
+                        .update_state(&record.id, AppState::Broken, None);
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(record)
+    }
+
+    /// Lists all registered applications ordered by ID.
+    pub fn list(&self) -> BridgeResult<Vec<ApplicationRecord>> {
+        self.registry.list()
+    }
+
+    /// Fetches a single application record by ID.
+    pub fn info(&self, id: &AppId) -> BridgeResult<ApplicationRecord> {
+        self.registry
+            .get(id)?
+            .ok_or_else(|| BridgeError::AppNotFound { id: id.clone() })
+    }
+
+    /// Launches a registered application through its runtime adapter.
+    pub fn launch(&self, id: &AppId, options: &LaunchOptions) -> BridgeResult<LaunchResult> {
+        let mut app = self.info(id)?;
+        let adapter = self.runtime(&app.runtime_id)?;
+
+        if !app.executable_path.exists() {
+            let _ = self.registry.update_state(id, AppState::Broken, None);
+            return Err(BridgeError::InvalidPath {
+                path: app.executable_path,
+                reason: "registered executable is missing on disk".to_owned(),
+            });
+        }
+
+        let availability = adapter.availability();
+        if !availability.available {
+            return Err(BridgeError::RuntimeUnavailable {
+                id: app.runtime_id,
+                reason: availability
+                    .reason
+                    .unwrap_or_else(|| "runtime is not available on this host".to_owned()),
+            });
+        }
+
+        if app.runtime_env_path.as_ref().is_none_or(|p| !p.exists()) {
+            let env_path = adapter.prepare_environment(&app)?;
+            app.runtime_env_path = Some(env_path.clone());
+            self.registry
+                .update_state(id, AppState::Ready, Some(&env_path))?;
+        }
+
+        let result = adapter.launch(&app, options)?;
+        self.registry.update_last_launched(id, Utc::now())?;
+        Ok(result)
+    }
+
+    /// Unregisters an application and optionally deletes Rill-managed files and runtime data.
+    ///
+    /// Never removes files outside Rill-managed directories (`apps_dir` and runtime root).
+    pub fn remove(&self, id: &AppId, options: &RemoveOptions) -> BridgeResult<RemovalResult> {
+        let app = self.info(id)?;
+        let mut removed_paths = Vec::new();
+        let mut warnings = Vec::new();
+
+        if options.purge_data {
+            if let Ok(adapter) = self.runtime(&app.runtime_id) {
+                removed_paths.extend(adapter.remove(&app, options)?);
+            } else {
+                warnings.push(format!(
+                    "runtime '{}' is not registered; skipped runtime-specific data cleanup",
+                    app.runtime_id
+                ));
+            }
+
+            if app.managed_dir.exists() {
+                let checked = ensure_within_managed_root(&app.managed_dir, &self.paths.apps_dir)?;
+                fs::remove_dir_all(&checked).map_err(|e| {
+                    BridgeError::io(format!("removing managed app dir {}", checked.display()), e)
+                })?;
+                removed_paths.push(checked);
+            }
+        }
+
+        let removed_record = self.registry.delete(id)?;
+        info!(app_id = %id, purged = options.purge_data, "unregistered application");
+
+        Ok(RemovalResult {
+            app_id: id.clone(),
+            removed_record,
+            removed_paths,
+            warnings,
+        })
+    }
+
+    fn runtime(&self, id: &RuntimeId) -> BridgeResult<Arc<dyn RuntimeAdapter>> {
+        self.runtimes
+            .get(id)
+            .cloned()
+            .ok_or_else(|| BridgeError::RuntimeNotFound { id: id.clone() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rill_bridge_api::{Architecture, DiagnosticCheck, ExecutableKind, RuntimeDiagnostics};
+    use rill_bridge_wine::pe::build_minimal_pe_bytes;
+
+    struct MockRuntime {
+        id: RuntimeId,
+        available: bool,
+        env_root: PathBuf,
+    }
+
+    impl RuntimeAdapter for MockRuntime {
+        fn id(&self) -> &RuntimeId {
+            &self.id
+        }
+
+        fn display_name(&self) -> &str {
+            "Mock Wine Runtime"
+        }
+
+        fn availability(&self) -> RuntimeAvailability {
+            RuntimeAvailability {
+                runtime_id: self.id.clone(),
+                display_name: self.display_name().to_owned(),
+                available: self.available,
+                version: self.available.then(|| "mock-1.0".to_owned()),
+                runner_path: None,
+                reason: (!self.available).then(|| "mock unavailable".to_owned()),
+            }
+        }
+
+        fn capabilities(&self) -> RuntimeCapabilities {
+            RuntimeCapabilities {
+                runtime_id: self.id.clone(),
+                supported_architectures: vec![Architecture::X86_64],
+                supported_kinds: vec![ExecutableKind::WindowsPe32Plus],
+                supports_per_app_env: true,
+                supports_portable_import: true,
+                supports_diagnostics: true,
+                notes: Vec::new(),
+            }
+        }
+
+        fn can_inspect(&self, path: &Path) -> bool {
+            path.extension().and_then(|s| s.to_str()) == Some("exe")
+        }
+
+        fn inspect(&self, path: &Path) -> BridgeResult<InspectionReport> {
+            Ok(InspectionReport {
+                path: path.to_path_buf(),
+                kind: ExecutableKind::WindowsPe32Plus,
+                architecture: Architecture::X86_64,
+                suggested_runtime: Some(self.id.clone()),
+                suggested_id: Some(derive_app_id_from_filename(path)),
+                suggested_name: Some("Mock App".to_owned()),
+                file_size: 128,
+                subsystem: Some("windows_cui".to_owned()),
+                is_dll: false,
+                is_64bit: true,
+                details: BTreeMap::new(),
+                warnings: Vec::new(),
+            })
+        }
+
+        fn prepare_registration(&self, _app: &ApplicationRecord) -> BridgeResult<()> {
+            Ok(())
+        }
+
+        fn prepare_environment(&self, app: &ApplicationRecord) -> BridgeResult<PathBuf> {
+            let env = self.env_root.join(app.id.as_str());
+            fs::create_dir_all(&env).unwrap();
+            Ok(env)
+        }
+
+        fn launch(
+            &self,
+            app: &ApplicationRecord,
+            _options: &LaunchOptions,
+        ) -> BridgeResult<LaunchResult> {
+            Ok(LaunchResult {
+                app_id: app.id.clone(),
+                runtime_id: self.id.clone(),
+                exit_code: Some(0),
+                stdout: Some("ok".to_owned()),
+                stderr: Some(String::new()),
+            })
+        }
+
+        fn remove(
+            &self,
+            app: &ApplicationRecord,
+            options: &RemoveOptions,
+        ) -> BridgeResult<Vec<PathBuf>> {
+            if !options.purge_data {
+                return Ok(Vec::new());
+            }
+            if let Some(env) = &app.runtime_env_path
+                && env.exists()
+            {
+                let checked = ensure_within_managed_root(env, &self.env_root)?;
+                fs::remove_dir_all(&checked).unwrap();
+                return Ok(vec![checked]);
+            }
+            Ok(Vec::new())
+        }
+
+        fn diagnostics(&self) -> RuntimeDiagnostics {
+            RuntimeDiagnostics {
+                runtime_id: self.id.clone(),
+                healthy: self.available,
+                checks: vec![DiagnosticCheck::pass("mock", "ready")],
+            }
+        }
+    }
+
+    #[test]
+    fn full_lifecycle_with_mock_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = BridgePaths::from_data_dir(tmp.path().join("bridge"));
+        paths.ensure_dirs().unwrap();
+        let registry = SqliteRegistry::open_in_memory().unwrap();
+        let env_root = paths.runtime_root(&RuntimeId::wine());
+        let adapter: Arc<dyn RuntimeAdapter> = Arc::new(MockRuntime {
+            id: RuntimeId::wine(),
+            available: true,
+            env_root: env_root.clone(),
+        });
+        let service = BridgeService::new(paths.clone(), registry, vec![adapter]);
+
+        let source = tmp.path().join("portable.exe");
+        fs::write(&source, build_minimal_pe_bytes(0x8664, true, 3, false)).unwrap();
+
+        let id = AppId::parse("portable-app").unwrap();
+        let rec = service
+            .import(ImportRequest::new(&source, id.clone()))
+            .unwrap();
+        assert_eq!(rec.state, AppState::Ready);
+        assert!(rec.executable_path.starts_with(&paths.apps_dir));
+        assert!(rec.runtime_env_path.as_ref().unwrap().exists());
+
+        // Duplicate import fails
+        let dup = service.import(ImportRequest::new(&source, id.clone()));
+        assert!(matches!(dup, Err(BridgeError::AppAlreadyExists { .. })));
+
+        // List & info
+        assert_eq!(service.list().unwrap().len(), 1);
+        assert_eq!(service.info(&id).unwrap().name, "Mock App");
+
+        // Launch updates last_launched_at
+        let launched = service.launch(&id, &LaunchOptions::default()).unwrap();
+        assert_eq!(launched.exit_code, Some(0));
+        assert!(service.info(&id).unwrap().last_launched_at.is_some());
+
+        // Remove with purge cleans managed files, never original source
+        let removed = service
+            .remove(&id, &RemoveOptions { purge_data: true })
+            .unwrap();
+        assert!(removed.removed_record);
+        assert_eq!(removed.removed_paths.len(), 2);
+        assert!(
+            source.exists(),
+            "original source file must never be deleted"
+        );
+        assert!(service.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_fails_cleanly_when_runtime_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = BridgePaths::from_data_dir(tmp.path().join("bridge"));
+        paths.ensure_dirs().unwrap();
+        let registry = SqliteRegistry::open_in_memory().unwrap();
+        let adapter: Arc<dyn RuntimeAdapter> = Arc::new(MockRuntime {
+            id: RuntimeId::wine(),
+            available: false,
+            env_root: paths.runtime_root(&RuntimeId::wine()),
+        });
+        let service = BridgeService::new(paths, registry, vec![adapter]);
+
+        let source = tmp.path().join("app.exe");
+        fs::write(&source, build_minimal_pe_bytes(0x8664, true, 2, false)).unwrap();
+
+        let err = service
+            .import(ImportRequest::new(&source, "my-app".parse().unwrap()))
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::RuntimeUnavailable { .. }));
+        assert!(service.list().unwrap().is_empty());
+    }
+}

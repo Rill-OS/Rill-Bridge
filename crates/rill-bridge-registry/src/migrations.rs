@@ -1,0 +1,112 @@
+use rusqlite::{Connection, Transaction};
+use tracing::{debug, info};
+
+use rill_bridge_api::{BridgeError, BridgeResult};
+
+struct Migration {
+    version: i64,
+    name: &'static str,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "initial_applications_schema",
+    sql: r#"
+CREATE TABLE IF NOT EXISTS applications (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    version TEXT,
+    executable_path TEXT NOT NULL,
+    original_path TEXT,
+    managed_dir TEXT NOT NULL,
+    runtime_env_path TEXT,
+    architecture TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    runtime_version TEXT,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_launched_at TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_applications_runtime_id ON applications (runtime_id);
+CREATE INDEX IF NOT EXISTS idx_applications_state ON applications (state);
+"#,
+}];
+
+/// Applies all pending schema migrations in version order inside transactions.
+pub fn run_migrations(conn: &mut Connection) -> BridgeResult<()> {
+    conn.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+"#,
+    )
+    .map_err(|e| BridgeError::RegistryError {
+        message: format!("failed to initialize schema_migrations table: {e}"),
+    })?;
+
+    for migration in MIGRATIONS {
+        let already_applied: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                [migration.version],
+                |row| row.get(0),
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to query migration v{}: {e}", migration.version),
+            })?;
+
+        if already_applied {
+            debug!(
+                version = migration.version,
+                name = migration.name,
+                "registry migration already applied"
+            );
+            continue;
+        }
+
+        let tx: Transaction<'_> = conn.transaction().map_err(|e| BridgeError::RegistryError {
+            message: format!("failed to start migration v{} tx: {e}", migration.version),
+        })?;
+        tx.execute_batch(migration.sql)
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to apply migration v{}: {e}", migration.version),
+            })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (?1, ?2)",
+            rusqlite::params![migration.version, migration.name],
+        )
+        .map_err(|e| BridgeError::RegistryError {
+            message: format!("failed to record migration v{}: {e}", migration.version),
+        })?;
+        tx.commit().map_err(|e| BridgeError::RegistryError {
+            message: format!("failed to commit migration v{}: {e}", migration.version),
+        })?;
+
+        info!(
+            version = migration.version,
+            name = migration.name,
+            "applied registry migration"
+        );
+    }
+
+    Ok(())
+}
+
+/// Returns the latest applied migration version, or `0` if none have been applied.
+pub fn current_schema_version(conn: &Connection) -> BridgeResult<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| BridgeError::RegistryError {
+        message: format!("failed to read schema version: {e}"),
+    })
+}
