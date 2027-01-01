@@ -1,0 +1,34 @@
+[package]
+name = "rill-bridge-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rill-bridge-api = { path = "../crates/rill-bridge-api" }
+rill-bridge-wine = { path = "../crates/rill-bridge-wine" }
+
+[[bin]]
+name = "pe_parser"
+path = "fuzz_targets/pe_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_parser"
+path = "fuzz_targets/manifest_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resource_scope"
+path = "fuzz_targets/resource_scope.rs"
+test = false
+doc = false
+bench = false

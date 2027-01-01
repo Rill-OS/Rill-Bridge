@@ -79,9 +79,11 @@ jobs:
           cargo test -p rill-bridge-api --test security_fuzz
           cargo test -p rill-bridge-wine --test pe_fuzz
 
-      - name: Install nightly and cargo-fuzz smoke check
+      - name: Install nightly and cargo-fuzz
         uses: dtolnay/rust-toolchain@nightly
-      - name: Run cargo-fuzz check
+      - name: Run bounded coverage-guided fuzzing targets
         run: |
           cargo install cargo-fuzz --locked
-          cargo +nightly fuzz --version
+          cargo +nightly fuzz run pe_parser -- -max_total_time=15
+          cargo +nightly fuzz run manifest_parser -- -max_total_time=15
+          cargo +nightly fuzz run resource_scope -- -max_total_time=15
