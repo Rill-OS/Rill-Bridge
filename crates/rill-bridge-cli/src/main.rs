@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -53,6 +53,22 @@ enum Commands {
     Inspect {
         /// Path to the executable file
         path: PathBuf,
+    },
+
+    /// End-to-end installer command: inspect, prepare env, run installer in bwrap, discover & register app
+    Install {
+        installer: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional silent/extra arguments passed to the installer (e.g. --installer-arg /S)
+        #[arg(long = "installer-arg")]
+        installer_args: Vec<String>,
+        /// Disable launching the native rill-wine-setup progress dialog
+        #[arg(long)]
+        no_ui: bool,
+        /// Optional path to the rill-wine-setup helper binary
+        #[arg(long)]
+        setup_ui_bin: Option<PathBuf>,
     },
 
     /// Import and register a portable application (single executable or directory)
@@ -407,6 +423,331 @@ fn init_logging() {
         .init();
 }
 
+fn collect_program_files_exes(prefix: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    for sub in ["drive_c/Program Files", "drive_c/Program Files (x86)"] {
+        let root = prefix.join(sub);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_dir() {
+                    stack.push(p);
+                } else if meta.file_type().is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                {
+                    let lower = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !lower.starts_with("unins")
+                        && !lower.contains("uninstall")
+                        && !lower.contains("updater")
+                        && !lower.contains("setup")
+                    {
+                        out.insert(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn emit_setup_event(events_path: &Path, ev: &serde_json::Value) {
+    if let Ok(mut fh) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events_path)
+    {
+        let _ = std::io::Write::write_all(&mut fh, format!("{ev}\n").as_bytes());
+    }
+}
+
+fn run_install_command(
+    cli: &Cli,
+    installer: PathBuf,
+    id: Option<String>,
+    installer_args: Vec<String>,
+    no_ui: bool,
+    setup_ui_bin: Option<PathBuf>,
+) -> BridgeResult<ExitCode> {
+    let service = build_service(cli)?;
+    let abs_installer = std::fs::canonicalize(&installer).map_err(|e| {
+        BridgeError::io(
+            format!("canonicalizing installer {}", installer.display()),
+            e,
+        )
+    })?;
+    let report = service.inspect(&abs_installer)?;
+    let app_id = match id {
+        Some(raw) => AppId::parse(raw)?,
+        None => AppId::parse(rill_bridge_api::derive_app_id_from_filename(&abs_installer))?,
+    };
+    let runtime_id = report
+        .suggested_runtime
+        .clone()
+        .unwrap_or_else(|| RuntimeId::parse("wine").expect("valid runtime id"));
+    let wine_bin = cli
+        .wine_runner
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/wine"));
+    let prefix_dir = service
+        .paths()
+        .runtime_root(&runtime_id)
+        .join(app_id.as_str());
+    let events_path = service
+        .paths()
+        .state_dir
+        .join(format!("install-{}.jsonl", app_id.as_str()));
+    let _ = std::fs::create_dir_all(service.paths().state_dir.as_path());
+    let _ = std::fs::write(&events_path, "");
+
+    // Spawn native rill-wine-setup UI helper when available and not suppressed.
+    let mut ui_child = if !no_ui && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let candidate = setup_ui_bin.unwrap_or_else(|| PathBuf::from("rill-wine-setup"));
+        std::process::Command::new(&candidate)
+            .arg("--events-file")
+            .arg(&events_path)
+            .env("RILL_SETUP_APP_NAME", app_id.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+    } else {
+        None
+    };
+
+    let cleanup_incomplete = |prefix: &Path| {
+        let _ = std::fs::remove_dir_all(prefix);
+    };
+
+    let init_start = std::time::Instant::now();
+    emit_setup_event(
+        &events_path,
+        &serde_json::json!({
+            "event": "base_init_started",
+            "base_key": format!("wine-sandbox-{}", app_id.as_str()),
+        }),
+    );
+
+    if let Err(e) = std::fs::create_dir_all(&prefix_dir) {
+        emit_setup_event(
+            &events_path,
+            &serde_json::json!({
+                "event": "dependency_failed",
+                "kind": "prefix",
+                "version": "wine",
+                "reason": e.to_string(),
+            }),
+        );
+        return Err(BridgeError::io("creating install prefix", e));
+    }
+
+    let build_bwrap = |exe: &Path, extra_args: &[String]| -> std::process::Command {
+        let mut cmd = std::process::Command::new("bwrap");
+        cmd.args([
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-net",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib",
+            "/lib64",
+            "--ro-bind-try",
+            "/etc",
+            "/etc",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--bind",
+        ])
+        .arg(&prefix_dir)
+        .arg(&prefix_dir)
+        .arg("--ro-bind")
+        .arg(&abs_installer)
+        .arg(&abs_installer);
+        if let Some(root) = rill_bridge_plugin_host::runtime_install_root(&wine_bin) {
+            cmd.arg("--ro-bind").arg(&root).arg(&root);
+        }
+        cmd.args(["--ro-bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix"]);
+        cmd.arg("--")
+            .arg(&wine_bin)
+            .arg(exe)
+            .args(extra_args)
+            .env("WINEPREFIX", &prefix_dir)
+            .env("WINEDEBUG", "-all")
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=");
+        cmd
+    };
+
+    let init_status = build_bwrap(Path::new("wineboot"), &["--init".to_owned()])
+        .status()
+        .map_err(|e| BridgeError::LaunchFailed {
+            app_id: app_id.clone(),
+            message: format!("failed to run sandboxed wineboot --init: {e}"),
+            stderr: None,
+        })?;
+    if !init_status.success() {
+        emit_setup_event(
+            &events_path,
+            &serde_json::json!({
+                "event": "dependency_failed",
+                "kind": "wineboot",
+                "version": "init",
+                "reason": format!("exit status {init_status}"),
+            }),
+        );
+        cleanup_incomplete(&prefix_dir);
+        return Err(BridgeError::LaunchFailed {
+            app_id,
+            message: format!("wineboot --init exited with {init_status}"),
+            stderr: None,
+        });
+    }
+    emit_setup_event(
+        &events_path,
+        &serde_json::json!({
+            "event": "base_init_completed",
+            "base_key": format!("wine-sandbox-{}", app_id.as_str()),
+            "duration_ms": init_start.elapsed().as_millis() as u64,
+        }),
+    );
+
+    let before_exes = collect_program_files_exes(&prefix_dir);
+    let inst_start = std::time::Instant::now();
+    emit_setup_event(
+        &events_path,
+        &serde_json::json!({
+            "event": "clone_started",
+            "base_key": runtime_id.as_str(),
+            "target": app_id.as_str(),
+            "strategy": "kernel_overlay",
+        }),
+    );
+
+    let inst_status = build_bwrap(&abs_installer, &installer_args)
+        .status()
+        .map_err(|e| BridgeError::LaunchFailed {
+            app_id: app_id.clone(),
+            message: format!("failed to launch sandboxed installer: {e}"),
+            stderr: None,
+        })?;
+    if !inst_status.success() {
+        emit_setup_event(
+            &events_path,
+            &serde_json::json!({
+                "event": "dependency_failed",
+                "kind": app_id.as_str(),
+                "version": "installer",
+                "reason": format!("installer exited with {inst_status}"),
+            }),
+        );
+        cleanup_incomplete(&prefix_dir);
+        return Err(BridgeError::LaunchFailed {
+            app_id,
+            message: format!("installer exited with {inst_status}"),
+            stderr: None,
+        });
+    }
+
+    let after_exes = collect_program_files_exes(&prefix_dir);
+    let new_exes: Vec<PathBuf> = after_exes.difference(&before_exes).cloned().collect();
+    let discovered = new_exes.first().ok_or_else(|| {
+        emit_setup_event(
+            &events_path,
+            &serde_json::json!({
+                "event": "dependency_failed",
+                "kind": app_id.as_str(),
+                "version": "discovery",
+                "reason": "no newly installed .exe discovered under Program Files",
+            }),
+        );
+        cleanup_incomplete(&prefix_dir);
+        BridgeError::LaunchFailed {
+            app_id: app_id.clone(),
+            message: "no newly installed .exe discovered under Program Files".to_owned(),
+            stderr: None,
+        }
+    })?;
+
+    let install_dir = discovered.parent().unwrap_or(&prefix_dir);
+    let exe_name = discovered
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned);
+    let req = ImportRequest {
+        source_path: install_dir.to_path_buf(),
+        executable_rel: exe_name.map(PathBuf::from),
+        id: Some(app_id.clone()),
+        name: None,
+        version: None,
+        runtime_id: Some(runtime_id),
+        copy_to_managed: true,
+        prepare_env: false,
+    };
+    let record = service.import(req)?;
+    emit_setup_event(
+        &events_path,
+        &serde_json::json!({
+            "event": "clone_completed",
+            "target": app_id.as_str(),
+            "strategy": "kernel_overlay",
+            "files_cloned": new_exes.len(),
+            "reflinked_files": 0,
+            "copied_files": new_exes.len(),
+            "duration_ms": inst_start.elapsed().as_millis() as u64,
+        }),
+    );
+
+    if let Some(mut ui) = ui_child.take() {
+        let _ = ui.try_wait();
+    }
+
+    if cli.json {
+        print_json(&serde_json::json!({
+            "app_id": record.id.as_str(),
+            "executable": record.executable_path,
+            "discovered_exe": discovered,
+            "events_file": events_path,
+            "install_ms": inst_start.elapsed().as_millis() as u64,
+        }))?;
+    } else {
+        println!("Installed '{}' ({})", record.id, record.name);
+        println!("  discovered: {}", discovered.display());
+        println!("  registered: {}", record.executable_path.display());
+        println!("  events:     {}", events_path.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn build_service(cli: &Cli) -> BridgeResult<BridgeService> {
     let mut config = match &cli.data_dir {
         Some(dir) => BridgeConfig::from_data_dir(dir),
@@ -566,6 +907,21 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+
+        Commands::Install {
+            installer,
+            id,
+            installer_args,
+            no_ui,
+            setup_ui_bin,
+        } => run_install_command(
+            &cli,
+            installer.clone(),
+            id.clone(),
+            installer_args.clone(),
+            *no_ui,
+            setup_ui_bin.clone(),
+        ),
 
         Commands::Inspect { path } => {
             let report = service.inspect(path)?;
