@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 chrono.workspace = true
 clap.workspace = true
-rill-appfs = { git = "https://github.com/Rill-OS/Rill-Wine.git", rev = "f0faaa58183259416b09595db31a32c454f2294f" }
+rill-appfs = { git = "https://github.com/Rill-OS/Rill-Wine.git", rev = "819f1c1164aba2d81411857c49040a4e165e9133" }
 rill-bridge-api.workspace = true
 rill-bridge-core.workspace = true
 rill-bridge-plugin-host.workspace = true

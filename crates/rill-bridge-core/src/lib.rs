@@ -17,12 +17,37 @@ use rill_bridge_api::{
 };
 use rill_bridge_plugin_host::{
     BackoffPolicy, LaunchPolicy, PluginSupervisor, SandboxMode, connect_unix_socket,
-    reattach_active_sessions, sha256_file, spawn_launch_plan, stop_session as stop_host_session,
+    reattach_active_sessions, sha256_file, stop_session as stop_host_session,
 };
 use rill_bridge_proto::v1::LaunchRequest as ProtoLaunchRequest;
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
 use rill_bridge_registry::{AppPolicy, PluginApproval, SqliteRegistry};
 use rill_bridge_wine::{WineConfig, WineRuntime};
+
+/// Resolves persistent kernel OverlayFS mounts for `prefix_dir` if the app uses
+/// a shared base (`<prefix>/.rill-overlay/lower_dir` metadata or manifest).
+/// Returns an empty `Vec` for conventional standalone prefixes.
+pub fn resolve_prefix_overlays(
+    prefix_dir: &Path,
+) -> Vec<rill_bridge_plugin_host::OverlayMount> {
+    let ov_root = prefix_dir.join(".rill-overlay");
+    let upper = ov_root.join("upper");
+    let work = ov_root.join("work");
+    let lower_meta = ov_root.join("lower_path");
+    let merged = prefix_dir.join("drive_c").join("windows");
+    if let Ok(raw) = fs::read_to_string(&lower_meta) {
+        let lower = PathBuf::from(raw.trim());
+        if lower.is_dir() && upper.is_dir() && work.is_dir() && merged.is_dir() {
+            return vec![rill_bridge_plugin_host::OverlayMount {
+                lower_dir: lower,
+                upper_dir: upper,
+                work_dir: work,
+                merged_target: merged,
+            }];
+        }
+    }
+    Vec::new()
+}
 
 /// Prepares Unified Application Filesystem v1 (`rill-appfs`) directories and
 /// host-controlled bind mounts for an application launch.
@@ -918,16 +943,19 @@ impl BridgeService {
             .state_dir
             .join("logs")
             .join(format!("{session_id}.log"));
-        let session = spawn_launch_plan(
+        let overlays = resolve_prefix_overlays(&host_prefix_dir);
+        let session = rill_bridge_plugin_host::spawn_launch_plan_with_overlays(
             &plan,
             &policy,
             &host_mounts,
+            &overlays,
             Some(&log_path),
             session_id,
             app_id,
             &runtime_id,
             use_systemd_scope,
             sandbox_mode,
+            None,
         )?;
         self.registry.upsert_session(&session)?;
         let _ = self

@@ -560,6 +560,41 @@ pub fn spawn_launch_plan_with_overlays(
         cmd.process_group(0);
     }
 
+    // Hold any acquired OverlayFS workdir locks for the exact lifetime of the child process.
+    let mut overlay_lock_files: Vec<fs::File> = Vec::with_capacity(overlays.len());
+    for ov in overlays {
+        if let Some(ov_root) = ov.work_dir.parent() {
+            let lock_path = ov_root.join(".overlay.lock");
+            if let Ok(lock_file) = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let fd = lock_file.as_raw_fd();
+                    unsafe extern "C" {
+                        fn flock(fd: i32, operation: i32) -> i32;
+                    }
+                    let rc = unsafe { flock(fd, 2 /* LOCK_EX */ | 4 /* LOCK_NB */) };
+                    if rc != 0 {
+                        return Err(BridgeError::LaunchFailed {
+                            app_id: app_id.clone(),
+                            message: format!(
+                                "overlay workdir '{}' is already locked by another active session",
+                                ov_root.display()
+                            ),
+                            stderr: None,
+                        });
+                    }
+                }
+                overlay_lock_files.push(lock_file);
+            }
+        }
+    }
+
     let mut child = cmd.spawn().map_err(|e| BridgeError::LaunchFailed {
         app_id: app_id.clone(),
         message: format!(
@@ -623,6 +658,7 @@ pub fn spawn_launch_plan_with_overlays(
     let _ = std::thread::Builder::new()
         .name("rill-child-reaper".to_owned())
         .spawn(move || {
+            let _hold_overlay_locks = overlay_lock_files;
             let exit_code = child.wait().ok().and_then(|s| s.code());
             if let Some(cb) = on_exit {
                 cb(exit_code);

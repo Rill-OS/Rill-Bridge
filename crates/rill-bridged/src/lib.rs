@@ -1311,11 +1311,13 @@ impl BridgeHost for BridgeDaemon {
                 );
             }
         });
+        let overlays = rill_bridge_core::resolve_prefix_overlays(&host_prefix_dir);
         let mut session = tokio::task::spawn_blocking(move || {
-            rill_bridge_plugin_host::spawn_launch_plan_with_exit(
+            rill_bridge_plugin_host::spawn_launch_plan_with_overlays(
                 &plan,
                 &policy,
                 &host_mounts,
+                &overlays,
                 Some(&log_path),
                 &sid_owned,
                 &app_id_owned,
