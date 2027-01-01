@@ -329,6 +329,19 @@ pub async fn reattach_active_sessions(
     let mut outcomes = Vec::with_capacity(sessions.len());
 
     for session in sessions {
+        // The host runs outside the plugin's `--unshare-pid` namespace, so PID liveness
+        // must be verified here rather than inside the sandboxed plugin.
+        if let Some(pid) = session.pid
+            && !is_pid_alive(pid)
+        {
+            outcomes.push(ReattachOutcome {
+                session_id: session.session_id.clone(),
+                attached: false,
+                message: format!("host check: pid {pid} is not alive; cannot reattach"),
+            });
+            continue;
+        }
+
         let resp = client
             .reattach(ReattachRequest {
                 session_id: session.session_id.clone(),

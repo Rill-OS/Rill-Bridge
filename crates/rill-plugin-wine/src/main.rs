@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -125,6 +125,9 @@ impl RuntimeCore for WinePlugin {
         }
         env.entry("WINEDEBUG".to_owned())
             .or_insert_with(|| "-all".to_owned());
+        // Avoid blocking on Mono/Gecko download prompts when running without network.
+        env.entry("WINEDLLOVERRIDES".to_owned())
+            .or_insert_with(|| "mscoree,mshtml=".to_owned());
 
         let mut args = vec![req.executable_path.clone()];
         args.extend(req.args);
@@ -218,15 +221,14 @@ impl RuntimeCore for WinePlugin {
         request: Request<ReattachRequest>,
     ) -> Result<Response<ReattachResponse>, Status> {
         let req = request.into_inner();
-        let pid_alive = req.pid > 0 && Path::new(&format!("/proc/{}", req.pid)).exists();
-        if !pid_alive {
-            return Ok(Response::new(ReattachResponse {
-                attached: false,
-                session: None,
-                message: format!("pid {} is not alive; cannot reattach", req.pid),
-            }));
+        if req.session_id.trim().is_empty() || req.app_id.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "session_id and app_id are required",
+            ));
         }
 
+        // The host owns the PID/scope outside bwrap --unshare-pid and verifies liveness
+        // before calling Reattach; this plugin records the host-attested session.
         let session = SessionInfo {
             session_id: req.session_id.clone(),
             app_id: req.app_id,
