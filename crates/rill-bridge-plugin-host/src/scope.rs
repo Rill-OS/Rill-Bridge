@@ -954,8 +954,8 @@ mod tests {
         let cursor = std::io::Cursor::new(payload);
         spawn_bounded_log_pump(cursor, log_path.clone(), 8_192);
 
-        for _ in 0..50 {
-            if log_path.with_extension("log.1").exists() {
+        for _ in 0..100 {
+            if log_path.with_extension("log.1").exists() && log_path.exists() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -963,6 +963,10 @@ mod tests {
         assert!(
             log_path.with_extension("log.1").exists(),
             "expected rotated pump.log.1"
+        );
+        assert!(
+            log_path.exists(),
+            "expected recreated active pump.log after rotation"
         );
         let current_len = fs::metadata(&log_path).unwrap().len();
         assert!(
