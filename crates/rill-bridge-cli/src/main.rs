@@ -685,7 +685,11 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
             // using discovered plugin manifests and persisted runner/permission approvals.
             let (Some(manifest), Some(plugin_dir)) = (manifest.as_ref(), plugin_dir.as_ref())
             else {
-                let sock = resolve_daemon_socket(cli.socket.as_deref());
+                let sock = if *no_scope || *no_sandbox {
+                    resolve_admin_socket(cli.socket.as_deref())
+                } else {
+                    resolve_daemon_socket(cli.socket.as_deref())
+                };
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

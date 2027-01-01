@@ -168,8 +168,8 @@ max = 1
             args: Vec::new(),
             env: Default::default(),
             disable_mono_gecko: false,
-            no_scope: true,
-            no_sandbox: true,
+            no_scope: false,
+            no_sandbox: false,
         })
         .await
         .unwrap_err();
@@ -210,15 +210,16 @@ max = 1
             args: Vec::new(),
             env: Default::default(),
             disable_mono_gecko: false,
-            no_scope: true,
+            no_scope: false,
             no_sandbox: false,
         })
         .await
         .unwrap_err();
     assert_eq!(dup.code(), Code::AlreadyExists);
 
-    // Sandbox opt-out MUST be refused without a persisted per-app allow_unsandboxed policy.
-    let denied = client
+    // Sandbox opt-out MUST be refused without a persisted per-app allow_unsandboxed policy
+    // (tested via admin.sock so it exercises the policy check after passing the socket check).
+    let denied = admin
         .launch(LaunchAppRequest {
             id: "demo-app".to_owned(),
             session_id: "unsandboxed-attempt".to_owned(),
@@ -563,9 +564,9 @@ max = 1
         .await
         .unwrap();
 
-    // Run 10 immediate-exit launches back to back.
+    // Run 10 immediate-exit launches back to back (via admin.sock for no_scope/no_sandbox).
     for i in 0..10 {
-        client
+        admin
             .launch(LaunchAppRequest {
                 id: "true-app".to_owned(),
                 session_id: format!("fast-exit-{i}"),

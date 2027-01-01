@@ -226,6 +226,9 @@ message PermissionGrantInfo {
   string revoked_at = 8;
   string granted_by = 9;
   bool active = 10;
+  // True for temporary grants: TTL expiry blocks future launches only and does
+  // NOT terminate or revoke already-open handles in currently running sessions.
+  bool expires_future_launches_only = 11;
 }
 
 message ListPermissionGrantsRequest {
@@ -249,6 +252,11 @@ message RevokePermissionResponse {
   repeated string affected_sessions = 3;
   string note = 4;
   string json = 5;
+  // Future launches are blocked immediately after revocation.
+  bool future_launches_blocked = 6;
+  // True when one or more running sessions retain existing mounts/FDs/device
+  // handles until stopped or restarted.
+  bool running_sessions_affected = 7;
 }
 
 message WatchEventsRequest {}

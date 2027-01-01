@@ -21,7 +21,11 @@ use rill_bridge_proto::host_v1::{
     ListPermissionRequestsRequest, PermissionDecision, PermissionRequestInput, RemoveAppRequest,
     ResolvePermissionRequestInput, RevokePermissionRequest, UpdateAppPolicyRequest,
 };
-use rill_bridged::{DaemonConfig, admin_socket_for, detect_app_scope_from_cgroup, serve_daemon};
+use rill_bridged::{
+    CallerKind, CgroupCheck, DaemonConfig, PeerContext, SocketRole, admin_socket_for,
+    classify_peer, detect_app_scope_from_cgroup, require_broker_admin, serve_daemon,
+    session_id_from_app_scope,
+};
 
 async fn connect_daemon(socket: &Path) -> Channel {
     let path: PathBuf = socket.to_path_buf();
@@ -73,6 +77,11 @@ fn cgroup_classifier_detects_managed_app_scopes() {
         Some("rill-app-demo-123.scope".to_owned())
     );
     assert_eq!(
+        session_id_from_app_scope("rill-app-demo-123.scope"),
+        Some("demo-123")
+    );
+    assert_eq!(session_id_from_app_scope("rill-app-.scope"), None);
+    assert_eq!(
         detect_app_scope_from_cgroup(
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/rill-bridged.service\n"
         ),
@@ -81,6 +90,52 @@ fn cgroup_classifier_detects_managed_app_scopes() {
     assert_eq!(
         detect_app_scope_from_cgroup("0::/user.slice/user-1000.slice/session-2.scope\n"),
         None
+    );
+}
+
+#[test]
+fn unknown_caller_identity_never_receives_admin_privileges() {
+    // Missing PID or unreadable/empty cgroup on admin.sock MUST become Unknown, never BrokerAdmin.
+    let (kind, scope) = classify_peer(SocketRole::BrokerAdmin, CgroupCheck::Unknown);
+    assert_eq!(kind, CallerKind::Unknown);
+    assert!(scope.is_none());
+
+    let mut req = tonic::Request::new(());
+    req.extensions_mut().insert(PeerContext {
+        uid: 1000,
+        pid: None,
+        caller_kind: kind,
+        app_scope: scope,
+    });
+    assert_eq!(
+        require_broker_admin(&req).unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    // Missing PeerContext completely also fails closed.
+    let bare_req = tonic::Request::new(());
+    assert_eq!(
+        require_broker_admin(&bare_req).unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    // Managed app scope on admin.sock MUST become Application and be rejected.
+    let (app_kind, app_scope) = classify_peer(
+        SocketRole::BrokerAdmin,
+        CgroupCheck::AppScope("rill-app-evil.scope".to_owned()),
+    );
+    assert_eq!(app_kind, CallerKind::Application);
+    assert_eq!(app_scope.as_deref(), Some("rill-app-evil.scope"));
+    let mut app_req = tonic::Request::new(());
+    app_req.extensions_mut().insert(PeerContext {
+        uid: 1000,
+        pid: Some(4242),
+        caller_kind: app_kind,
+        app_scope,
+    });
+    assert_eq!(
+        require_broker_admin(&app_req).unwrap_err().code(),
+        Code::PermissionDenied
     );
 }
 
@@ -198,6 +253,87 @@ async fn same_uid_unprivileged_socket_cannot_self_approve_or_mutate_policy() {
             .unwrap_err()
             .code(),
         Code::PermissionDenied
+    );
+
+    // Untrusted caller on bridge.sock cannot disable systemd scope tracking or sandboxing.
+    assert_eq!(
+        app_client
+            .launch(LaunchAppRequest {
+                id: "evil-app".to_owned(),
+                session_id: "escape-no-scope".to_owned(),
+                args: vec![],
+                env: Default::default(),
+                disable_mono_gecko: false,
+                no_scope: true,
+                no_sandbox: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        app_client
+            .launch(LaunchAppRequest {
+                id: "evil-app".to_owned(),
+                session_id: "escape-no-sandbox".to_owned(),
+                args: vec![],
+                env: Default::default(),
+                disable_mono_gecko: false,
+                no_scope: false,
+                no_sandbox: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // Duplicate pending request for same (app_id, permission, resource_scope) is rejected.
+    assert_eq!(
+        app_client
+            .request_permission(PermissionRequestInput {
+                app_id: "evil-app".to_owned(),
+                permission: "network".to_owned(),
+                resource_scope: String::new(),
+                reason: "spam duplicate".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::AlreadyExists
+    );
+
+    // Rate limit rejects bursts exceeding 5 new requests per 60s window per app.
+    let mut hit_limit = false;
+    for perm in [
+        "audio",
+        "gpu",
+        "display_x11",
+        "display_wayland",
+        "usb",
+        "home_read",
+    ] {
+        match app_client
+            .request_permission(PermissionRequestInput {
+                app_id: "evil-app".to_owned(),
+                permission: perm.to_owned(),
+                resource_scope: String::new(),
+                reason: "spam burst".to_owned(),
+            })
+            .await
+        {
+            Ok(_) => {}
+            Err(status) if status.code() == Code::ResourceExhausted => {
+                hit_limit = true;
+                break;
+            }
+            Err(status) => panic!("unexpected error for '{perm}': {status}"),
+        }
+    }
+    assert!(
+        hit_limit,
+        "expected ResourceExhausted rate limit on permission request spam"
     );
 
     // Malformed resource scopes are rejected cleanly.
@@ -328,7 +464,7 @@ max = 1
 
     // 1. Launch denied by default (no systemd_scope grant yet).
     assert_eq!(
-        app_client
+        broker
             .launch(LaunchAppRequest {
                 id: "broker-app".to_owned(),
                 session_id: "s-deny-default".to_owned(),
@@ -344,12 +480,68 @@ max = 1
         Code::FailedPrecondition
     );
 
-    // 2. Request + Temporary grant (1s TTL): works immediately, fails after expiry!
+    // 1b. Resource-specific grants MUST be rejected rather than silently broadened!
+    let req_scoped = app_client
+        .request_permission(PermissionRequestInput {
+            app_id: "broker-app".to_owned(),
+            permission: "systemd_scope".to_owned(),
+            resource_scope: "/home/user/only-this-file".to_owned(),
+            reason: "should not be broadened".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        broker
+            .resolve_permission_request(ResolvePermissionRequestInput {
+                request_id: req_scoped.request_id.clone(),
+                decision: PermissionDecision::Temporary as i32,
+                ttl_seconds: 60,
+                resolved_by: "rill-shell".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        broker
+            .resolve_permission_request(ResolvePermissionRequestInput {
+                request_id: req_scoped.request_id.clone(),
+                decision: PermissionDecision::Persistent as i32,
+                ttl_seconds: 0,
+                resolved_by: "rill-shell".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    // Denying a resource-specific request IS safe and allowed, then clear the denial.
+    broker
+        .resolve_permission_request(ResolvePermissionRequestInput {
+            request_id: req_scoped.request_id,
+            decision: PermissionDecision::Deny as i32,
+            ttl_seconds: 0,
+            resolved_by: "rill-shell".to_owned(),
+        })
+        .await
+        .unwrap();
+    broker
+        .revoke_permission(RevokePermissionRequest {
+            app_id: "broker-app".to_owned(),
+            permission: "systemd_scope".to_owned(),
+            resource_scope: String::new(),
+        })
+        .await
+        .unwrap();
+
+    // 2. Request + Temporary grant (1s TTL, permission-wide): works immediately, fails after expiry!
     let req_temp = app_client
         .request_permission(PermissionRequestInput {
             app_id: "broker-app".to_owned(),
             permission: "systemd_scope".to_owned(),
-            resource_scope: "session-temp".to_owned(),
+            resource_scope: String::new(),
             reason: "one-off launch".to_owned(),
         })
         .await
@@ -365,9 +557,11 @@ max = 1
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(res_temp.grant.unwrap().grant_kind, "temporary");
+    let temp_grant = res_temp.grant.unwrap();
+    assert_eq!(temp_grant.grant_kind, "temporary");
+    assert!(temp_grant.expires_future_launches_only);
 
-    app_client
+    broker
         .launch(LaunchAppRequest {
             id: "broker-app".to_owned(),
             session_id: "s-temp-ok".to_owned(),
@@ -382,7 +576,7 @@ max = 1
 
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(
-        app_client
+        broker
             .launch(LaunchAppRequest {
                 id: "broker-app".to_owned(),
                 session_id: "s-temp-expired".to_owned(),
@@ -418,7 +612,7 @@ max = 1
         })
         .await
         .unwrap();
-    app_client
+    broker
         .launch(LaunchAppRequest {
             id: "broker-app".to_owned(),
             session_id: "s-persist-ok".to_owned(),
@@ -461,6 +655,8 @@ max = 1
         .unwrap()
         .into_inner();
     assert!(rev.revoked_count >= 1);
+    assert!(rev.future_launches_blocked);
+    assert!(rev.running_sessions_affected);
     assert!(rev.restart_required);
     assert!(
         rev.affected_sessions
@@ -477,7 +673,7 @@ max = 1
         .unwrap()
         .into_inner()
         .requests;
-    assert_eq!(all_reqs.len(), 2);
+    assert_eq!(all_reqs.len(), 3);
 
     let all_grants = app_client
         .list_permission_grants(ListPermissionGrantsRequest {
@@ -487,7 +683,7 @@ max = 1
         .unwrap()
         .into_inner()
         .grants;
-    assert!(all_grants.len() >= 2);
+    assert!(all_grants.len() >= 3);
     assert!(all_grants.iter().all(|g| !g.active));
 
     // 5. Explicit Deny overrides even a newly granted persistent permission.
@@ -513,7 +709,7 @@ max = 1
         .into_inner();
     assert_eq!(denied.request.unwrap().status, "denied");
     assert_eq!(
-        app_client
+        broker
             .launch(LaunchAppRequest {
                 id: "broker-app".to_owned(),
                 session_id: "s-explicit-deny".to_owned(),

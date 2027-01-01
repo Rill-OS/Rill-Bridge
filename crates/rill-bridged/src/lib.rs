@@ -6,14 +6,14 @@
 
 pub mod auth;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use tokio::net::UnixListener;
@@ -25,8 +25,8 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 pub use auth::{
-    AuthorizedIncoming, CallerKind, PeerContext, SocketRole, admin_socket_for,
-    detect_app_scope_from_cgroup, require_broker_admin,
+    AuthorizedIncoming, CallerKind, CgroupCheck, PeerContext, SocketRole, admin_socket_for,
+    classify_peer, detect_app_scope_from_cgroup, require_broker_admin, session_id_from_app_scope,
 };
 use rill_bridge_api::{
     AppId, ImportRequest, PermissionGrantKind, PermissionGrantRecord, PermissionRequestRecord,
@@ -123,6 +123,11 @@ pub fn reconcile_sessions(service: &BridgeService) -> ReconciliationSummary {
     summary
 }
 
+/// Maximum new permission requests accepted per app within [`PERMISSION_REQUEST_WINDOW`].
+const MAX_PERMISSION_REQUESTS_PER_WINDOW: usize = 5;
+/// Sliding window for per-application permission-request rate limiting.
+const PERMISSION_REQUEST_WINDOW: Duration = Duration::from_secs(60);
+
 struct DaemonInner {
     service: Mutex<BridgeService>,
     supervisor: Arc<PluginSupervisor>,
@@ -132,6 +137,8 @@ struct DaemonInner {
     events_tx: broadcast::Sender<LifecycleEvent>,
     /// In-flight session IDs reserved atomically across async plugin startup/RPCs.
     reserved_sessions: Mutex<HashSet<String>>,
+    /// Per-app sliding-window timestamps for permission-request rate limiting.
+    request_rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
 /// RAII guard releasing an atomic session reservation on early return or panic.
@@ -241,6 +248,7 @@ impl BridgeDaemon {
                 sandbox_mode: config.sandbox_mode,
                 events_tx,
                 reserved_sessions: Mutex::new(HashSet::new()),
+                request_rate_limits: Mutex::new(HashMap::new()),
             }),
         };
         Ok((daemon, summary))
@@ -329,6 +337,7 @@ fn permission_grant_to_proto(rec: &PermissionGrantRecord) -> PermissionGrantInfo
         revoked_at: rec.revoked_at.map(|d| d.to_rfc3339()).unwrap_or_default(),
         granted_by: rec.granted_by.clone(),
         active: rec.is_active_at(now),
+        expires_future_launches_only: rec.grant_kind == PermissionGrantKind::Temporary,
     }
 }
 
@@ -549,12 +558,23 @@ impl BridgeHost for BridgeDaemon {
         &self,
         req: Request<PermissionRequestInput>,
     ) -> Result<Response<PermissionRequestInfo>, Status> {
-        // Callable on bridge.sock by unprivileged/app callers: ONLY records a
-        // pending request and emits an event for Rill-Shell / Rill-Security.
-        // Never grants permission!
+        // Callable on bridge.sock: ONLY records a pending request and emits an
+        // event for Rill-Shell / Rill-Security. Never grants permission!
+        // Unknown/unverifiable callers are rejected outright.
+        let ctx = req
+            .extensions()
+            .get::<PeerContext>()
+            .cloned()
+            .ok_or_else(|| {
+                Status::permission_denied("missing peer authorization context; failing closed")
+            })?;
+        if ctx.caller_kind == CallerKind::Unknown {
+            return Err(Status::permission_denied(
+                "permission request refused: caller identity could not be verified",
+            ));
+        }
+
         let r = req.into_inner();
-        let app_id =
-            AppId::parse(&r.app_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let permission = r
             .permission
             .parse::<PluginPermission>()
@@ -565,6 +585,89 @@ impl BridgeHost for BridgeDaemon {
             Some(validate_resource_scope(&r.resource_scope).map_err(Status::invalid_argument)?)
         };
         let reason = validate_request_reason(&r.reason).map_err(Status::invalid_argument)?;
+
+        let app_id = {
+            let svc = self.inner.service.lock().expect("service mutex poisoned");
+            if ctx.caller_kind == CallerKind::Application {
+                // Bind app-originated requests strictly to the authenticated session's app_id.
+                let scope = ctx.app_scope.as_deref().ok_or_else(|| {
+                    Status::permission_denied("application caller missing verified scope identity")
+                })?;
+                let sid = session_id_from_app_scope(scope).ok_or_else(|| {
+                    Status::permission_denied(format!(
+                        "unrecognized managed application scope '{scope}'"
+                    ))
+                })?;
+                let session = svc
+                    .all_active_sessions()
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .into_iter()
+                    .find(|s| s.session_id == sid || s.unit_name == scope)
+                    .ok_or_else(|| {
+                        Status::permission_denied(format!(
+                            "no active host-tracked session matches scope '{scope}'"
+                        ))
+                    })?;
+                if !r.app_id.trim().is_empty() && r.app_id.trim() != session.app_id.as_str() {
+                    return Err(Status::permission_denied(format!(
+                        "spoofed app_id '{}' does not match authenticated session app '{}'",
+                        r.app_id, session.app_id
+                    )));
+                }
+                session.app_id
+            } else {
+                let parsed =
+                    AppId::parse(&r.app_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let _ = svc
+                    .info(&parsed)
+                    .map_err(|e| Status::not_found(e.to_string()))?;
+                parsed
+            }
+        };
+
+        // Deduplicate: reject if an identical pending request already exists.
+        {
+            let svc = self.inner.service.lock().expect("service mutex poisoned");
+            let existing_pending = svc
+                .list_permission_requests(Some(&app_id), true)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            if let Some(dup) = existing_pending
+                .iter()
+                .find(|p| p.permission == permission && p.resource_scope == resource_scope)
+            {
+                return Err(Status::already_exists(format!(
+                    "pending permission request '{}' already exists for app '{}' and permission '{}'",
+                    dup.request_id, app_id, permission
+                )));
+            }
+        }
+
+        // Per-app sliding-window rate limit to prevent popup spam.
+        {
+            let now_inst = Instant::now();
+            let mut limits = self
+                .inner
+                .request_rate_limits
+                .lock()
+                .expect("request_rate_limits mutex poisoned");
+            let q = limits.entry(app_id.as_str().to_owned()).or_default();
+            while let Some(&front) = q.front() {
+                if now_inst.duration_since(front) >= PERMISSION_REQUEST_WINDOW {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if q.len() >= MAX_PERMISSION_REQUESTS_PER_WINDOW {
+                return Err(Status::resource_exhausted(format!(
+                    "rate limit exceeded: app '{}' submitted more than {} permission requests in {}s",
+                    app_id,
+                    MAX_PERMISSION_REQUESTS_PER_WINDOW,
+                    PERMISSION_REQUEST_WINDOW.as_secs()
+                )));
+            }
+            q.push_back(now_inst);
+        }
 
         let rec = PermissionRequestRecord {
             request_id: generate_broker_id("req"),
@@ -578,14 +681,13 @@ impl BridgeHost for BridgeDaemon {
             resolved_by: None,
             expires_at: None,
         };
-        {
-            let svc = self.inner.service.lock().expect("service mutex poisoned");
-            let _ = svc
-                .info(&app_id)
-                .map_err(|e| Status::not_found(e.to_string()))?;
-            svc.insert_permission_request(&rec)
-                .map_err(|e| Status::internal(e.to_string()))?;
-        }
+        self.inner
+            .service
+            .lock()
+            .expect("service mutex poisoned")
+            .insert_permission_request(&rec)
+            .map_err(|e| Status::internal(e.to_string()))?;
+
         self.inner.emit(
             LifecycleEventKind::PermissionRequested,
             app_id.as_str(),
@@ -686,6 +788,20 @@ impl BridgeHost for BridgeDaemon {
                 return Err(Status::failed_precondition(format!(
                     "permission request '{}' is already resolved ({})",
                     r.request_id, existing.status
+                )));
+            }
+            // Never silently broaden a resource-specific grant into a permission-wide grant.
+            // Denying a resource-specific request is safe and allowed.
+            if existing.resource_scope.is_some()
+                && matches!(
+                    grant_kind,
+                    PermissionGrantKind::Temporary | PermissionGrantKind::Persistent
+                )
+            {
+                return Err(Status::failed_precondition(format!(
+                    "cannot grant resource-specific permission '{}' with scope '{}': current bubblewrap runtime cannot enforce fine-grained resource scopes and refuses to broaden it to permission-wide access",
+                    existing.permission,
+                    existing.resource_scope.as_deref().unwrap_or_default()
                 )));
             }
             let grant = PermissionGrantRecord {
@@ -832,11 +948,13 @@ impl BridgeHost for BridgeDaemon {
             !affected_sessions.is_empty() && permission_requires_restart(permission);
         let note = if restart_required {
             format!(
-                "revoked '{permission}', but {} running session(s) retain existing bind mounts and open file/device handles until stopped or restarted",
+                "revoked '{permission}': future launches are blocked immediately, but {} running session(s) retain existing bind mounts and open file/device handles until stopped or restarted",
                 affected_sessions.len()
             )
         } else {
-            format!("revoked '{permission}' for '{app_id}'")
+            format!(
+                "revoked '{permission}' for '{app_id}': future launches are blocked immediately"
+            )
         };
         self.inner.emit(
             LifecycleEventKind::PermissionRevoked,
@@ -850,6 +968,8 @@ impl BridgeHost for BridgeDaemon {
             "permission": permission.as_str(),
             "resource_scope": scope,
             "revoked_count": revoked_count,
+            "future_launches_blocked": true,
+            "running_sessions_affected": restart_required,
             "restart_required": restart_required,
             "affected_sessions": affected_sessions,
             "note": note,
@@ -860,6 +980,8 @@ impl BridgeHost for BridgeDaemon {
             affected_sessions,
             note,
             json,
+            future_launches_blocked: true,
+            running_sessions_affected: restart_required,
         }))
     }
 
@@ -867,7 +989,22 @@ impl BridgeHost for BridgeDaemon {
         &self,
         req: Request<LaunchAppRequest>,
     ) -> Result<Response<SessionResponse>, Status> {
+        let caller_is_admin = req
+            .extensions()
+            .get::<PeerContext>()
+            .is_some_and(|c| c.caller_kind == CallerKind::BrokerAdmin);
         let r = req.into_inner();
+        // Prevent untrusted/application callers from disabling mandatory isolation or scope tracking.
+        if r.no_scope && !caller_is_admin {
+            return Err(Status::permission_denied(
+                "disabling systemd scope tracking (no_scope) requires trusted broker/admin socket (admin.sock)",
+            ));
+        }
+        if r.no_sandbox && !caller_is_admin {
+            return Err(Status::permission_denied(
+                "disabling sandbox isolation (no_sandbox) requires trusted broker/admin socket (admin.sock)",
+            ));
+        }
         let app_id = AppId::parse(&r.id).map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         let (app, approval, app_policy, grants, existing_active) = {
@@ -975,9 +1112,13 @@ impl BridgeHost for BridgeDaemon {
             }
             match g.grant_kind {
                 PermissionGrantKind::Persistent | PermissionGrantKind::Temporary => {
-                    granted_for_app.insert(g.permission);
+                    // Never silently broaden a resource-specific grant to permission-wide access.
+                    if g.resource_scope.is_none() {
+                        granted_for_app.insert(g.permission);
+                    }
                 }
                 PermissionGrantKind::Denied => {
+                    // Explicit deny (permission-wide or resource-specific) always blocks.
                     denied_for_app.insert(g.permission);
                 }
             }

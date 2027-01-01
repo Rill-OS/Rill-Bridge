@@ -171,7 +171,7 @@ max = 1
 
     // Launch #1 (cold: spawns plugin, checks SHA-256, handshakes over UDS, launches app).
     let t_cold = Instant::now();
-    client
+    admin
         .launch(LaunchAppRequest {
             id: "bench-app".to_owned(),
             session_id: "grpc-bench-0".to_owned(),
@@ -197,7 +197,7 @@ max = 1
     let mut warm_ms = Vec::with_capacity(99);
     for i in 1..100 {
         let t = Instant::now();
-        client
+        admin
             .launch(LaunchAppRequest {
                 id: "bench-app".to_owned(),
                 session_id: format!("grpc-bench-{i}"),

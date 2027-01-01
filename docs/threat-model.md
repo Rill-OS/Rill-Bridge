@@ -50,10 +50,13 @@ The host gRPC service (`proto/rill/bridge/host/v1/host.proto`) separates **reque
 - **`ListPermissionRequests`** / **`ListPermissionGrants`**: allows `Rill-Shell` / `Rill-Security` / CLI to inspect pending requests and grant/denial audit history.
 - **`ResolvePermissionRequest`** (broker/admin-only via `admin.sock`): atomically transitions a `Pending` request to one of:
   - `PERMISSION_DECISION_DENY`: records explicit denial (`grant_kind = denied`). Explicit denial overrides any active grant and strips the permission from `app_policies`.
-  - `PERMISSION_DECISION_TEMPORARY`: grants until `now + ttl_seconds`. Expired grants stop authorizing launches automatically.
+  - `PERMISSION_DECISION_TEMPORARY`: grants until `now + ttl_seconds` (`expires_future_launches_only = true`). TTL expiry blocks **future launches** automatically and does **not** terminate or revoke already-running sessions or open handles.
   - `PERMISSION_DECISION_PERSISTENT`: durable grant in SQLite until revoked.
-- **`RevokePermission`** (broker/admin-only via `admin.sock`): marks matching active grants with `revoked_at` (preserving audit trail), removes permission-wide grants from `app_policies`, emits `LIFECYCLE_EVENT_KIND_PERMISSION_REVOKED`, and returns `restart_required` + `affected_sessions`.
-- **Resource-specific grants**: `resource_scope` is validated against `..` traversal, null bytes, control characters, and a 512-byte limit.
+- **`RevokePermission`** (broker/admin-only via `admin.sock`): marks matching active grants with `revoked_at` (preserving audit trail), removes permission-wide grants from `app_policies`, emits `LIFECYCLE_EVENT_KIND_PERMISSION_REVOKED`, and returns `future_launches_blocked = true`, `running_sessions_affected`, `restart_required`, and `affected_sessions`.
+- **No silent broadening of resource-specific grants**: `resource_scope` is validated against `..` traversal, null bytes, control characters, and a 512-byte limit. Because the current `bubblewrap` runtime enforces coarse permission-level mounts/flags, `ResolvePermissionRequest` **refuses** `TEMPORARY` and `PERSISTENT` grants when `resource_scope` is set (denying is allowed), and `BridgeDaemon::launch` never promotes a `resource_scope`-bound grant to permission-wide access.
+- **Anti-spam protection**: `RequestPermission` rejects duplicate pending requests for the same `(app_id, permission, resource_scope)` (`ALREADY_EXISTS`) and enforces a per-app sliding-window rate limit (`5` requests per `60s`, returning `RESOURCE_EXHAUSTED`).
+- **Caller binding**: `CallerKind::Unknown` (missing PID or unreadable/empty `/proc/<pid>/cgroup`) fails closed on **both** privileged RPCs and `RequestPermission`. `CallerKind::Application` callers have `RequestPermission` strictly bound to their authenticated `rill-app-<session_id>.scope` session record; spoofed `app_id` values are rejected with `PERMISSION_DENIED`.
+- **Mandatory isolation**: untrusted/unprivileged callers cannot disable systemd scope tracking (`no_scope`) or sandboxing (`no_sandbox`); both require `CallerKind::BrokerAdmin` on `admin.sock` (and `no_sandbox` additionally requires persisted `allow_unsandboxed == true`).
 
 Effective permissions evaluated at launch time:
 ```text
@@ -86,10 +89,14 @@ effective = ((app_policy.permissions ∪ active_grants) \ active_denials) ∩ pl
 - Cgroup classifier detects `rill-app-*.scope` across systemd slice paths (`security_auth_boundary.rs`).
 - Deterministic fuzz tests exercise `AppId`, `RuntimeId`, `PluginPermission`, `validate_resource_scope`, `validate_request_reason`, `PluginManifest::parse_toml`, and `parse_pe_bytes` (2,048 mutated/truncated PE inputs) with zero panics.
 
-### Known Limitations & Unresolved Findings
-1. **Unprivileged same-UID process outside `rill-app-*.scope`:** A malicious native process running directly as the user (not inside a `rill-app-*.scope` cgroup) can still connect to `admin.sock` because both sockets live under the same UID (`0600`). Full protection against arbitrary same-UID host malware requires a separate privileged broker UID or polkit/Rill-Security attestation (`pidfd` + executable/signed-caller verification).
-2. **Resource-specific runtime enforcement:** `resource_scope` is validated, stored, and auditable in `permission_grants`, but `bwrap` launch enforcement currently operates at the coarse permission level (e.g., `home_read` / `network`) rather than dynamically binding only individual `resource_scope` paths or firewalling individual hosts.
+### Known Limitations, Remaining Same-UID Limits & Future `Rill-Security` Requirements
+1. **Unprivileged same-UID host processes outside `rill-app-*.scope`:** Any malicious native process running directly as the same user (not inside a `rill-app-*.scope` cgroup) can still connect to `admin.sock` because both sockets live under the same UID (`0600`). Same-UID separation is therefore **not** complete protection against arbitrary user-session malware.
+2. **Future `Rill-Security` integration requirements** (no custom privileged daemon is built in Rill-Bridge yet):
+   - Separate privileged broker UID or polkit/system-service attestation (`pidfd` + binary signature verification) to protect `admin.sock` from arbitrary same-UID host malware.
+   - Trusted compositor-owned `Rill-Shell` permission dialog so apps cannot spoof or clickjack approval prompts.
+   - Fine-grained kernel/proxy enforcement (Landlock rulesets, per-path bind mounts, nftables/egress proxy) before enabling `resource_scope` grants.
+   - Dynamic revocation hooks (Wayland/PipeWire compositor revocation or controlled scope termination) for already-open file descriptors and device handles.
 3. **TOCTOU between plugin hash check and exec:** Plugin SHA-256 verification runs before `bwrap` spawns the binary. If a same-UID attacker can write to the plugin directory, they could race the swap. Future hardening should open an immutable `O_RDONLY` fd and pass it via `execveat` / `memfd_create`.
-4. **Live RustSec auditing (`cargo-audit` / `cargo-deny`) and coverage-guided fuzzing (`cargo-fuzz`):** Neither `cargo-audit`, `cargo-deny`, nor `cargo-fuzz` was installed in this environment. Deterministic in-process mutation fuzzing was run instead; CI should install and run `cargo audit`, `cargo deny check`, and `cargo fuzz` continuously.
+4. **Live RustSec auditing (`cargo-audit` / `cargo-deny`) and coverage-guided fuzzing (`cargo-fuzz`):** Configured in `.github/workflows/ci.yml` and `deny.toml`. Neither tool was installed on the local development host, so deterministic in-process mutation fuzzing was run locally.
 5. **X11 isolation:** Granting `display_x11` exposes the X11 socket, which inherently lacks strong client isolation (keylogging/screen reading). Prefer `display_wayland` where possible.
 6. **Wine prefixes are not security sandboxes:** Configuration separation only; security isolation comes from `bubblewrap` and host-side `LaunchPlan` validation.
