@@ -590,20 +590,26 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                 .map_err(|e| BridgeError::Internal {
                     message: format!("failed to start Tokio runtime: {e}"),
                 })?;
-            let session = rt.block_on(service.launch_via_plugin(
-                &supervisor,
-                manifest,
-                plugin_dir,
-                &sid,
-                &app_id,
-                &app.executable_path,
-                managed_app_dir,
-                args,
-                extra_env,
-                approved_runners,
-                !*no_scope,
-                sandbox_mode,
-            ))?;
+            let session = rt.block_on(async {
+                let res = service
+                    .launch_via_plugin(
+                        &supervisor,
+                        manifest,
+                        plugin_dir,
+                        &sid,
+                        &app_id,
+                        &app.executable_path,
+                        managed_app_dir,
+                        args,
+                        extra_env,
+                        approved_runners,
+                        !*no_scope,
+                        sandbox_mode,
+                    )
+                    .await;
+                supervisor.shutdown_all().await;
+                res
+            })?;
             if cli.json {
                 print_json(&session)?;
             } else {
@@ -746,20 +752,26 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                     .map_err(|e| BridgeError::Internal {
                         message: format!("failed to start Tokio runtime: {e}"),
                     })?;
-                let session = rt.block_on(service.launch_via_plugin(
-                    &supervisor,
-                    manifest,
-                    plugin_dir,
-                    session_id,
-                    &app_id,
-                    executable,
-                    None,
-                    args,
-                    Default::default(),
-                    approved_runners,
-                    !*no_scope,
-                    sandbox_mode,
-                ))?;
+                let session = rt.block_on(async {
+                    let res = service
+                        .launch_via_plugin(
+                            &supervisor,
+                            manifest,
+                            plugin_dir,
+                            session_id,
+                            &app_id,
+                            executable,
+                            None,
+                            args,
+                            Default::default(),
+                            approved_runners,
+                            !*no_scope,
+                            sandbox_mode,
+                        )
+                        .await;
+                    supervisor.shutdown_all().await;
+                    res
+                })?;
                 if cli.json {
                     print_json(&session)?;
                 } else {
@@ -800,10 +812,15 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                         message: format!("failed to start Tokio runtime: {e}"),
                     })?;
                 let outcomes = rt.block_on(async {
-                    let socket = supervisor
+                    let res = match supervisor
                         .ensure_started(&runtime_id, approval.as_ref())
-                        .await?;
-                    service.reattach_plugin_sessions(&socket, &runtime_id).await
+                        .await
+                    {
+                        Ok(socket) => service.reattach_plugin_sessions(&socket, &runtime_id).await,
+                        Err(e) => Err(e),
+                    };
+                    supervisor.shutdown_all().await;
+                    res
                 })?;
                 if cli.json {
                     let items: Vec<_> = outcomes

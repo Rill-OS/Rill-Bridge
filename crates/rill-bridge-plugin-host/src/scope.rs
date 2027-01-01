@@ -563,4 +563,52 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, BridgeError::LaunchFailed { .. }));
     }
+
+    #[test]
+    fn stale_or_pid_only_session_identity_never_signals_process() {
+        let my_pid = std::process::id();
+        let actual_start = read_proc_start_time(my_pid).unwrap();
+        let actual_boot = read_boot_id().unwrap();
+
+        let base = SessionRecord {
+            session_id: "id-test".to_owned(),
+            app_id: AppId::parse("test-app").unwrap(),
+            runtime_id: RuntimeId::parse("wine").unwrap(),
+            unit_name: "rill-app-id-test.scope".to_owned(),
+            pid: Some(my_pid),
+            process_start_time: Some(actual_start),
+            boot_id: Some(actual_boot),
+            scope_invocation_id: None,
+            state: SessionState::Running,
+            started_at: Utc::now(),
+            ended_at: None,
+            exit_code: None,
+        };
+        assert!(verify_session_identity(&base).is_ok());
+
+        // Wrong boot_id must be rejected and stop_session must refuse to signal us.
+        let wrong_boot = SessionRecord {
+            boot_id: Some("00000000-0000-0000-0000-000000000000".to_owned()),
+            ..base.clone()
+        };
+        assert!(verify_session_identity(&wrong_boot).is_err());
+        assert!(!stop_session(&wrong_boot, true).unwrap());
+
+        // Wrong start_time (simulating PID reuse) must be rejected.
+        let wrong_start = SessionRecord {
+            process_start_time: Some(actual_start.wrapping_add(99)),
+            ..base.clone()
+        };
+        assert!(verify_session_identity(&wrong_start).is_err());
+        assert!(!stop_session(&wrong_start, true).unwrap());
+
+        // Missing both start_time and scope_invocation_id (PID-only) must be rejected.
+        let pid_only = SessionRecord {
+            process_start_time: None,
+            scope_invocation_id: None,
+            ..base
+        };
+        assert!(verify_session_identity(&pid_only).is_err());
+        assert!(!stop_session(&pid_only, true).unwrap());
+    }
 }

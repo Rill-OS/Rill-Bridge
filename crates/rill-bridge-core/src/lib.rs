@@ -927,4 +927,47 @@ mod tests {
         assert!(matches!(err, BridgeError::RuntimeUnavailable { .. }));
         assert!(service.list().unwrap().is_empty());
     }
+
+    #[test]
+    fn directory_import_preserves_structure_and_safe_purge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = BridgePaths::from_data_dir(tmp.path().join("bridge"));
+        paths.ensure_dirs().unwrap();
+        let registry = SqliteRegistry::open_in_memory().unwrap();
+        let adapter: Arc<dyn RuntimeAdapter> = Arc::new(MockRuntime {
+            id: RuntimeId::wine(),
+            available: true,
+            env_root: paths.runtime_root(&RuntimeId::wine()),
+        });
+        let service = BridgeService::new(paths.clone(), registry, vec![adapter]);
+
+        let src_dir = tmp.path().join("src-app");
+        fs::create_dir_all(src_dir.join("config")).unwrap();
+        fs::write(
+            src_dir.join("app.exe"),
+            build_minimal_pe_bytes(0x8664, true, 2, false),
+        )
+        .unwrap();
+        fs::write(src_dir.join("helper.dll"), b"dll-bytes").unwrap();
+        fs::write(src_dir.join("config/settings.ini"), b"k=v\n").unwrap();
+
+        let id = AppId::parse("multi-file-app").unwrap();
+        let mut req = ImportRequest::new(&src_dir, id.clone());
+        req.executable_rel = Some(PathBuf::from("app.exe"));
+        let rec = service.import(req).unwrap();
+
+        assert!(rec.managed_dir.join("app.exe").is_file());
+        assert!(rec.managed_dir.join("helper.dll").is_file());
+        assert!(rec.managed_dir.join("config/settings.ini").is_file());
+
+        // Purge deletes managed copy & prefix, NEVER the original source directory.
+        let removed = service
+            .remove(&id, &RemoveOptions { purge_data: true })
+            .unwrap();
+        assert!(removed.removed_record);
+        assert!(!rec.managed_dir.exists());
+        assert!(src_dir.join("app.exe").is_file());
+        assert!(src_dir.join("helper.dll").is_file());
+        assert!(src_dir.join("config/settings.ini").is_file());
+    }
 }
