@@ -207,11 +207,26 @@ max = 1
             env: Default::default(),
             disable_mono_gecko: false,
             no_scope: true,
-            no_sandbox: true,
+            no_sandbox: false,
         })
         .await
         .unwrap_err();
     assert_eq!(dup.code(), Code::AlreadyExists);
+
+    // Sandbox opt-out MUST be refused without a persisted per-app allow_unsandboxed policy.
+    let denied = client
+        .launch(LaunchAppRequest {
+            id: "demo-app".to_owned(),
+            session_id: "unsandboxed-attempt".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+            disable_mono_gecko: false,
+            no_scope: true,
+            no_sandbox: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
 
     // Remove app emits AppRemoved event.
     client

@@ -373,7 +373,7 @@ impl BridgeHost for BridgeDaemon {
         let r = req.into_inner();
         let app_id = AppId::parse(&r.id).map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        let (app, approval, existing_active) = {
+        let (app, approval, app_policy, existing_active) = {
             let svc = self.inner.service.lock().expect("service mutex poisoned");
             let app = svc
                 .info(&app_id)
@@ -381,10 +381,13 @@ impl BridgeHost for BridgeDaemon {
             let approval = svc
                 .plugin_approval(&app.runtime_id)
                 .map_err(|e| Status::internal(e.to_string()))?;
+            let app_policy = svc
+                .app_policy(&app_id)
+                .map_err(|e| Status::internal(e.to_string()))?;
             let active = svc
                 .all_active_sessions()
                 .map_err(|e| Status::internal(e.to_string()))?;
-            (app, approval, active)
+            (app, approval, app_policy, active)
         };
 
         let session_id = if r.session_id.trim().is_empty() {
@@ -442,11 +445,31 @@ impl BridgeHost for BridgeDaemon {
             extra_env.insert("WINEDLLOVERRIDES".to_owned(), "mscoree,mshtml=".to_owned());
         }
 
+        // Gate sandbox opt-out behind an explicit persisted per-application trust policy.
+        let allow_unsandboxed = app_policy.as_ref().is_some_and(|p| p.allow_unsandboxed);
+        if r.no_sandbox && !allow_unsandboxed {
+            return Err(Status::permission_denied(format!(
+                "sandbox opt-out refused: app '{}' has no persisted allow_unsandboxed policy",
+                app_id
+            )));
+        }
         let sandbox_mode = if r.no_sandbox {
             SandboxMode::Disabled
         } else {
             self.inner.sandbox_mode
         };
+
+        // Compute effective application permissions as the intersection of the plugin's
+        // approved permissions and the app's own persisted permission record (fail closed).
+        let effective_app_permissions: BTreeSet<rill_bridge_api::PluginPermission> =
+            match &app_policy {
+                Some(p) => approval
+                    .approved_permissions
+                    .intersection(&p.permissions)
+                    .copied()
+                    .collect(),
+                None => BTreeSet::new(),
+            };
 
         let managed_app_dir = (app.managed_dir.is_dir()
             && app.executable_path.starts_with(&app.managed_dir))
@@ -527,7 +550,7 @@ impl BridgeHost for BridgeDaemon {
 
         let policy = rill_bridge_plugin_host::LaunchPolicy::new(
             approval.approved_runners,
-            approval.approved_permissions,
+            effective_app_permissions,
             vec![apps_dir, runtimes_dir],
         );
 
@@ -559,8 +582,31 @@ impl BridgeHost for BridgeDaemon {
         let sid_owned = session_id.clone();
         let app_id_owned = app_id.clone();
         let rt_id_owned = app.runtime_id.clone();
+        let inner_for_exit = self.inner.clone();
+        let sid_for_exit = session_id.clone();
+        let app_for_exit = app_id.as_str().to_owned();
+        let rt_for_exit = app.runtime_id.as_str().to_owned();
+        let on_exit: rill_bridge_plugin_host::ExitCallback = Box::new(move |exit_code| {
+            let _ = inner_for_exit
+                .service
+                .lock()
+                .expect("service mutex poisoned")
+                .update_session_state(
+                    &sid_for_exit,
+                    SessionState::Stopped,
+                    Some(Utc::now()),
+                    exit_code,
+                );
+            inner_for_exit.emit(
+                LifecycleEventKind::AppExited,
+                &app_for_exit,
+                &rt_for_exit,
+                &sid_for_exit,
+                format!("natural exit (code={exit_code:?})"),
+            );
+        });
         let session = tokio::task::spawn_blocking(move || {
-            rill_bridge_plugin_host::spawn_launch_plan(
+            rill_bridge_plugin_host::spawn_launch_plan_with_exit(
                 &plan,
                 &policy,
                 &host_mounts,
@@ -570,6 +616,7 @@ impl BridgeHost for BridgeDaemon {
                 &rt_id_owned,
                 use_scope,
                 sandbox_mode,
+                Some(on_exit),
             )
         })
         .await

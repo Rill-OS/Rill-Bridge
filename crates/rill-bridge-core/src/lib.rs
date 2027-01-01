@@ -21,7 +21,7 @@ use rill_bridge_plugin_host::{
 };
 use rill_bridge_proto::v1::LaunchRequest as ProtoLaunchRequest;
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
-use rill_bridge_registry::{PluginApproval, SqliteRegistry};
+use rill_bridge_registry::{AppPolicy, PluginApproval, SqliteRegistry};
 use rill_bridge_wine::{WineConfig, WineRuntime};
 
 /// Configuration for initializing [`BridgeService`].
@@ -521,6 +521,28 @@ impl BridgeService {
         self.registry
             .update_state(app_id, AppState::Ready, Some(env_path))?;
         self.registry.update_last_launched(app_id, Utc::now())
+    }
+
+    /// Updates a session's lifecycle state (used by async child exit reapers).
+    pub fn update_session_state(
+        &self,
+        session_id: &str,
+        state: rill_bridge_api::SessionState,
+        ended_at: Option<chrono::DateTime<Utc>>,
+        exit_code: Option<i32>,
+    ) -> BridgeResult<bool> {
+        self.registry
+            .update_session_state(session_id, state, ended_at, exit_code)
+    }
+
+    /// Saves or updates persisted per-application permissions and sandbox opt-out policy.
+    pub fn set_app_policy(&self, policy: &AppPolicy) -> BridgeResult<()> {
+        self.registry.set_app_policy(policy)
+    }
+
+    /// Loads the persisted per-application policy, if configured.
+    pub fn app_policy(&self, app_id: &AppId) -> BridgeResult<Option<AppPolicy>> {
+        self.registry.get_app_policy(app_id)
     }
 
     /// Creates a [`PluginSupervisor`] rooted under this service's managed `state_dir`.

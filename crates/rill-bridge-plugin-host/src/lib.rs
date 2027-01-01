@@ -15,14 +15,16 @@ pub use discovery::{
 
 pub use jobs::{HostJobEvent, HostJobInfo, JobContext, JobManager, is_terminal};
 pub use launch_plan::{
-    LaunchPlanViolation, LaunchPolicy, map_proto_permission, validate_launch_plan,
+    ALLOWED_PLUGIN_ENV_KEYS, LaunchPlanViolation, LaunchPolicy, map_proto_permission,
+    resolve_effective_mounts, validate_launch_plan,
 };
 pub use sandbox::{build_app_bwrap_args, build_bwrap_args, bwrap_available};
 pub use scope::{
-    MAX_DIAGNOSTIC_BYTES, MAX_LOG_BYTES, ReattachOutcome, build_systemd_scope_args, is_pid_alive,
-    is_pid_alive_verified, read_boot_id, read_proc_start_time, read_scope_invocation_id,
-    reattach_active_sessions, spawn_launch_plan, stop_session, systemd_run_available,
-    unit_name_for_session, validate_session_id, verify_session_identity,
+    ExitCallback, MAX_DIAGNOSTIC_BYTES, MAX_LOG_BYTES, ReattachOutcome, build_systemd_scope_args,
+    is_pid_alive, is_pid_alive_verified, read_boot_id, read_proc_start_time,
+    read_scope_invocation_id, reattach_active_sessions, spawn_launch_plan,
+    spawn_launch_plan_with_exit, stop_session, systemd_run_available, unit_name_for_session,
+    validate_session_id, verify_session_identity,
 };
 pub use supervisor::{
     BackoffPolicy, PluginStatus, PluginSupervisor, SandboxMode, SupervisorState,

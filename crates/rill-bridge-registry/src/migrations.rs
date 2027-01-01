@@ -93,6 +93,18 @@ ALTER TABLE sessions ADD COLUMN scope_invocation_id TEXT;
 ALTER TABLE plugin_approvals ADD COLUMN approved_runners_json TEXT NOT NULL DEFAULT '[]';
 "#,
     },
+    Migration {
+        version: 5,
+        name: "per_application_policies",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS app_policies (
+    app_id TEXT PRIMARY KEY NOT NULL,
+    permissions_json TEXT NOT NULL DEFAULT '[]',
+    allow_unsandboxed INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"#,
+    },
 ];
 
 /// Applies all pending schema migrations in version order inside transactions.

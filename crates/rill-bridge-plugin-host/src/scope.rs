@@ -2,6 +2,7 @@
 //! sandboxing, per-session stderr logging, PID start-time verification, and reattach).
 
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use rill_bridge_api::{AppId, BridgeError, BridgeResult, RuntimeId, SessionRecord
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
 use rill_bridge_proto::v1::{LaunchPlan, LaunchPlanMount, ReattachRequest};
 
-use crate::launch_plan::{LaunchPolicy, validate_launch_plan};
+use crate::launch_plan::{LaunchPolicy, resolve_effective_mounts, validate_launch_plan};
 use crate::sandbox::{build_app_bwrap_args, bwrap_available};
 use crate::supervisor::{SandboxMode, connect_unix_socket};
 
@@ -66,16 +67,73 @@ fn rotate_log_if_needed(log_path: &Path) {
     }
 }
 
-/// Reads at most the tail `MAX_DIAGNOSTIC_BYTES` from a session log file.
+/// Reads at most the tail `MAX_DIAGNOSTIC_BYTES` from a session log file without
+/// ever loading the entire file into memory.
 fn read_bounded_diagnostic(log_path: &Path) -> Option<String> {
-    let data = fs::read(log_path).ok()?;
-    let slice = if data.len() > MAX_DIAGNOSTIC_BYTES {
-        &data[data.len() - MAX_DIAGNOSTIC_BYTES..]
-    } else {
-        &data[..]
-    };
-    let text = String::from_utf8_lossy(slice).trim().to_owned();
+    let mut file = fs::File::open(log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let read_len = len.min(MAX_DIAGNOSTIC_BYTES as u64) as usize;
+    if read_len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(read_len as u64);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; read_len];
+    let n = file.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]).trim().to_owned();
     (!text.is_empty()).then_some(text)
+}
+
+/// Opens a secure log file (`0600`, `O_NOFOLLOW` on Unix) without following symlinks.
+fn open_secure_log_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.mode(0o600).custom_flags(O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Streams a child's stderr pipe into `log_path` using fixed 4 KiB buffers, rotating
+/// live once `max_bytes` is reached so runaway output cannot fill disk or RAM.
+fn spawn_bounded_log_pump(
+    mut reader: impl Read + Send + 'static,
+    log_path: PathBuf,
+    max_bytes: u64,
+) {
+    let _ = std::thread::Builder::new()
+        .name("rill-log-pump".to_owned())
+        .spawn(move || {
+            let mut file = match open_secure_log_file(&log_path) {
+                Ok(f) => f,
+                Err(_) => return,
+            };
+            let mut written: u64 = 0;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if written.saturating_add(n as u64) > max_bytes {
+                    let _ = file.flush();
+                    drop(file);
+                    let rotated = log_path.with_extension("log.1");
+                    let _ = fs::rename(&log_path, rotated);
+                    file = match open_secure_log_file(&log_path) {
+                        Ok(f) => f,
+                        Err(_) => return,
+                    };
+                    written = 0;
+                }
+                if file.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                written = written.saturating_add(n as u64);
+            }
+        });
 }
 
 /// Generates a deterministic, safe systemd scope unit name for a session ID.
@@ -267,10 +325,14 @@ pub fn is_pid_alive(pid: u32) -> bool {
     read_proc_start_time(pid).is_some()
 }
 
+/// Callback invoked on a background reaper thread when a launched application exits naturally.
+pub type ExitCallback = Box<dyn FnOnce(Option<i32>) + Send + 'static>;
+
 /// Validates a plugin-provided [`LaunchPlan`] against `policy` (managed roots only!),
-/// appends host-controlled mounts afterwards (`host_mounts`), wraps the app in `bwrap`
-/// and `systemd-run --user --scope` according to settings, logs stderr to a per-session
-/// file, and verifies the process did not immediately exit before reporting `Running`.
+/// merges mounts with authoritative host precedence ([`resolve_effective_mounts`]),
+/// wraps the app in `bwrap` and `systemd-run --user --scope` according to settings,
+/// streams stderr through a bounded rotating log pump, and reaps the child asynchronously
+/// (no `std::mem::forget(child)`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_launch_plan(
     plan: &LaunchPlan,
@@ -283,6 +345,35 @@ pub fn spawn_launch_plan(
     use_systemd_scope: bool,
     sandbox_mode: SandboxMode,
 ) -> BridgeResult<SessionRecord> {
+    spawn_launch_plan_with_exit(
+        plan,
+        policy,
+        host_mounts,
+        log_path,
+        session_id,
+        app_id,
+        runtime_id,
+        use_systemd_scope,
+        sandbox_mode,
+        None,
+    )
+}
+
+/// Same as [`spawn_launch_plan`], with an optional exit callback fired when the child
+/// process terminates naturally and is reaped.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_launch_plan_with_exit(
+    plan: &LaunchPlan,
+    policy: &LaunchPolicy,
+    host_mounts: &[LaunchPlanMount],
+    log_path: Option<&Path>,
+    session_id: &str,
+    app_id: &AppId,
+    runtime_id: &RuntimeId,
+    use_systemd_scope: bool,
+    sandbox_mode: SandboxMode,
+    on_exit: Option<ExitCallback>,
+) -> BridgeResult<SessionRecord> {
     // Validate session ID before constructing any log path or systemd unit name.
     validate_session_id(session_id)?;
 
@@ -293,13 +384,14 @@ pub fn spawn_launch_plan(
         stderr: None,
     })?;
 
-    // Combine validated plugin mounts with host-owned mounts (e.g. read-only .exe & prefix).
-    let mut effective_mounts = plan.mounts.clone();
-    for hm in host_mounts {
-        if !effective_mounts.iter().any(|m| m.host_path == hm.host_path) {
-            effective_mounts.push(hm.clone());
+    // Merge with authoritative host mount precedence (rejects overlaps & rw weakening).
+    let effective_mounts = resolve_effective_mounts(&plan.mounts, host_mounts).map_err(|v| {
+        BridgeError::LaunchFailed {
+            app_id: app_id.clone(),
+            message: v.to_string(),
+            stderr: None,
         }
-    }
+    })?;
 
     let (inner_cmd, inner_args) = match sandbox_mode {
         SandboxMode::Required => {
@@ -415,7 +507,7 @@ pub fn spawn_launch_plan(
         .stdin(Stdio::null())
         .stdout(Stdio::null());
 
-    // Capture stderr to a secure per-session log file (mode 0600, O_NOFOLLOW) with rotation.
+    // Stream stderr through a bounded rotating log pump (mode 0600, O_NOFOLLOW).
     let owned_log_path = log_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("rill-session-{session_id}.log")));
@@ -423,23 +515,7 @@ pub fn spawn_launch_plan(
         let _ = fs::create_dir_all(parent);
     }
     rotate_log_if_needed(&owned_log_path);
-
-    let mut log_opts = OpenOptions::new();
-    log_opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0o400000;
-        log_opts.mode(0o600).custom_flags(O_NOFOLLOW);
-    }
-    match log_opts.open(&owned_log_path) {
-        Ok(file) => {
-            cmd.stderr(Stdio::from(file));
-        }
-        Err(_) => {
-            cmd.stderr(Stdio::null());
-        }
-    }
+    cmd.stderr(Stdio::piped());
 
     if !plan.working_dir.trim().is_empty() {
         cmd.current_dir(&plan.working_dir);
@@ -460,11 +536,16 @@ pub fn spawn_launch_plan(
         stderr: None,
     })?;
 
+    if let Some(stderr_pipe) = child.stderr.take() {
+        spawn_bounded_log_pump(stderr_pipe, owned_log_path.clone(), MAX_LOG_BYTES);
+    }
+
     // Check briefly that the process didn't immediately crash (e.g. missing bwrap mount or scope error).
     let probe_start = Instant::now();
     while probe_start.elapsed() < Duration::from_millis(120) {
         if let Ok(Some(status)) = child.try_wait() {
             if !status.success() {
+                std::thread::sleep(Duration::from_millis(10));
                 let stderr = read_bounded_diagnostic(&owned_log_path);
                 return Err(BridgeError::LaunchFailed {
                     app_id: app_id.clone(),
@@ -475,7 +556,23 @@ pub fn spawn_launch_plan(
                     stderr,
                 });
             }
-            break;
+            if let Some(cb) = on_exit {
+                cb(status.code());
+            }
+            return Ok(SessionRecord {
+                session_id: session_id.to_owned(),
+                app_id: app_id.clone(),
+                runtime_id: runtime_id.clone(),
+                unit_name,
+                pid: Some(child.id()),
+                process_start_time: None,
+                boot_id: read_boot_id(),
+                scope_invocation_id: None,
+                state: SessionState::Stopped,
+                started_at: Utc::now(),
+                ended_at: Some(Utc::now()),
+                exit_code: status.code(),
+            });
         }
         std::thread::sleep(Duration::from_millis(15));
     }
@@ -488,7 +585,16 @@ pub fn spawn_launch_plan(
     } else {
         None
     };
-    std::mem::forget(child);
+
+    // Reap the child asynchronously on a dedicated waiter thread instead of mem::forget(child).
+    let _ = std::thread::Builder::new()
+        .name("rill-child-reaper".to_owned())
+        .spawn(move || {
+            let exit_code = child.wait().ok().and_then(|s| s.code());
+            if let Some(cb) = on_exit {
+                cb(exit_code);
+            }
+        });
 
     Ok(SessionRecord {
         session_id: session_id.to_owned(),
@@ -698,5 +804,165 @@ mod tests {
             );
         }
         assert!(validate_session_id(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn natural_exit_fires_callback_without_mem_forget() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("exit.log");
+        let plan = LaunchPlan {
+            command: "/usr/bin/true".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+            working_dir: String::new(),
+            mounts: Vec::new(),
+            requested_permissions: Vec::new(),
+        };
+        let policy = LaunchPolicy::new(
+            BTreeSet::from([PathBuf::from("/usr/bin/true")]),
+            BTreeSet::<PluginPermission>::new(),
+            vec![tmp.path().to_path_buf()],
+        );
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_cb = exited.clone();
+        let rec = spawn_launch_plan_with_exit(
+            &plan,
+            &policy,
+            &[],
+            Some(&log_path),
+            "natural-exit-sess",
+            &AppId::parse("exit-app").unwrap(),
+            &RuntimeId::parse("reference").unwrap(),
+            false,
+            SandboxMode::Disabled,
+            Some(Box::new(move |code| {
+                if code == Some(0) {
+                    exited_cb.store(true, Ordering::SeqCst);
+                }
+            })),
+        )
+        .unwrap();
+
+        for _ in 0..50 {
+            if exited.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "expected exit callback to fire with code 0"
+        );
+        assert!(rec.pid.is_some());
+    }
+
+    #[test]
+    fn bounded_log_pump_rotates_during_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("pump.log");
+        let payload = vec![b'x'; 25_000];
+        let cursor = std::io::Cursor::new(payload);
+        spawn_bounded_log_pump(cursor, log_path.clone(), 8_192);
+
+        for _ in 0..50 {
+            if log_path.with_extension("log.1").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            log_path.with_extension("log.1").exists(),
+            "expected rotated pump.log.1"
+        );
+        let current_len = fs::metadata(&log_path).unwrap().len();
+        assert!(
+            current_len <= 8_192,
+            "active log exceeded max_bytes: {current_len}"
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: 1000 lightweight launch/exit cycles + RSS + zombie count"]
+    fn benchmark_1000_launch_exit_cycles() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        fn read_rss_kb() -> u64 {
+            fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmRSS:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = LaunchPolicy::new(
+            BTreeSet::from([PathBuf::from("/usr/bin/true")]),
+            BTreeSet::<PluginPermission>::new(),
+            vec![tmp.path().to_path_buf()],
+        );
+        let plan = LaunchPlan {
+            command: "/usr/bin/true".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+            working_dir: String::new(),
+            mounts: Vec::new(),
+            requested_permissions: Vec::new(),
+        };
+        let app_id = AppId::parse("bench-app").unwrap();
+        let rt_id = RuntimeId::parse("reference").unwrap();
+
+        let rss_before = read_rss_kb();
+        let reaped = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        for i in 0..1000 {
+            let reaped_cb = reaped.clone();
+            let log_path = tmp.path().join("bench.log");
+            let sid = format!("bench-{i}");
+            spawn_launch_plan_with_exit(
+                &plan,
+                &policy,
+                &[],
+                Some(&log_path),
+                &sid,
+                &app_id,
+                &rt_id,
+                false,
+                SandboxMode::Disabled,
+                Some(Box::new(move |_| {
+                    reaped_cb.fetch_add(1, Ordering::Relaxed);
+                })),
+            )
+            .unwrap();
+        }
+        let elapsed = start.elapsed();
+        for _ in 0..200 {
+            if reaped.load(Ordering::Relaxed) == 1000 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rss_after = read_rss_kb();
+        println!(
+            "BENCH_1000: elapsed={:?} avg_ms={:.3} reaped={} rss_before_kb={} rss_after_kb={} rss_delta_kb={}",
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / 1000.0,
+            reaped.load(Ordering::Relaxed),
+            rss_before,
+            rss_after,
+            rss_after as i64 - rss_before as i64
+        );
+        assert_eq!(reaped.load(Ordering::Relaxed), 1000);
     }
 }

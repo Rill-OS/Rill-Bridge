@@ -27,6 +27,16 @@ pub struct PluginApproval {
     pub approved_at: DateTime<Utc>,
 }
 
+/// Persisted per-application permission and sandbox-opt-out policy, strictly
+/// separate from plugin-level approvals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPolicy {
+    pub app_id: AppId,
+    pub permissions: BTreeSet<PluginPermission>,
+    pub allow_unsandboxed: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// SQLite-backed persistent registry of Rill Bridge applications.
 pub struct SqliteRegistry {
     conn: Connection,
@@ -603,6 +613,75 @@ WHERE plugin_id = ?1
             approved_at: parse_dt(&approved_at_str, "approved_at")?,
         }))
     }
+
+    // -----------------------------------------------------------------------
+    // Persisted per-application permission & sandbox opt-out policies
+    // -----------------------------------------------------------------------
+
+    /// Saves or updates explicit per-application permissions and unsandboxed opt-in.
+    pub fn set_app_policy(&self, policy: &AppPolicy) -> BridgeResult<()> {
+        let perms_json =
+            serde_json::to_string(&policy.permissions).map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to serialize app permissions: {e}"),
+            })?;
+        self.conn
+            .execute(
+                r#"
+INSERT INTO app_policies (app_id, permissions_json, allow_unsandboxed, updated_at)
+VALUES (?1, ?2, ?3, ?4)
+ON CONFLICT(app_id) DO UPDATE SET
+    permissions_json = excluded.permissions_json,
+    allow_unsandboxed = excluded.allow_unsandboxed,
+    updated_at = excluded.updated_at
+"#,
+                params![
+                    policy.app_id.as_str(),
+                    perms_json,
+                    if policy.allow_unsandboxed { 1i64 } else { 0i64 },
+                    policy.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to store app policy for '{}': {e}", policy.app_id),
+            })?;
+        Ok(())
+    }
+
+    /// Loads the persisted per-application policy, if one has been configured.
+    pub fn get_app_policy(&self, app_id: &AppId) -> BridgeResult<Option<AppPolicy>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT app_id, permissions_json, allow_unsandboxed, updated_at FROM app_policies WHERE app_id = ?1",
+                [app_id.as_str()],
+                |row| {
+                    let id_str: String = row.get(0)?;
+                    let perms_json: String = row.get(1)?;
+                    let allow_unsandboxed: i64 = row.get(2)?;
+                    let updated_at_str: String = row.get(3)?;
+                    Ok((id_str, perms_json, allow_unsandboxed != 0, updated_at_str))
+                },
+            )
+            .optional()
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to query app policy for '{app_id}': {e}"),
+            })?;
+
+        let Some((id_str, perms_json, allow_unsandboxed, updated_at_str)) = row else {
+            return Ok(None);
+        };
+        let permissions: BTreeSet<PluginPermission> =
+            serde_json::from_str(&perms_json).map_err(|e| BridgeError::RegistryError {
+                message: format!("invalid permissions_json for app '{app_id}': {e}"),
+            })?;
+
+        Ok(Some(AppPolicy {
+            app_id: AppId::parse(id_str)?,
+            permissions,
+            allow_unsandboxed,
+            updated_at: parse_dt(&updated_at_str, "updated_at")?,
+        }))
+    }
 }
 
 fn path_to_string(path: &Path) -> BridgeResult<String> {
@@ -827,7 +906,7 @@ mod tests {
         assert_eq!(reg.list().unwrap().len(), 1);
         let check = reg.health_check();
         assert_eq!(check.status, rill_bridge_api::CheckStatus::Pass);
-        assert!(check.message.contains("schema v4"));
+        assert!(check.message.contains("schema v5"));
     }
 
     #[test]

@@ -209,6 +209,63 @@ pub fn validate_launch_plan(
     Ok(())
 }
 
+/// Combines validated plugin mounts with authoritative host mounts.
+///
+/// Rejects any plugin mount that overlaps (equals, is an ancestor of, or is a descendant of)
+/// a host-controlled mount, preventing a plugin from weakening host read-only restrictions
+/// or shadowing host-mounted executables/prefixes.
+pub fn resolve_effective_mounts(
+    plugin_mounts: &[rill_bridge_proto::v1::LaunchPlanMount],
+    host_mounts: &[rill_bridge_proto::v1::LaunchPlanMount],
+) -> Result<Vec<rill_bridge_proto::v1::LaunchPlanMount>, LaunchPlanViolation> {
+    let mut effective = Vec::with_capacity(plugin_mounts.len() + host_mounts.len());
+
+    for pm in plugin_mounts {
+        let pm_host = Path::new(&pm.host_path);
+        let pm_target = if pm.target_path.trim().is_empty() {
+            pm_host
+        } else {
+            Path::new(&pm.target_path)
+        };
+
+        for hm in host_mounts {
+            let hm_host = Path::new(&hm.host_path);
+            let hm_target = if hm.target_path.trim().is_empty() {
+                hm_host
+            } else {
+                Path::new(&hm.target_path)
+            };
+
+            let host_overlaps = pm_host.starts_with(hm_host) || hm_host.starts_with(pm_host);
+            let target_overlaps =
+                pm_target.starts_with(hm_target) || hm_target.starts_with(pm_target);
+
+            if host_overlaps || target_overlaps {
+                // Allow exact identical mount ONLY when the plugin does not weaken read_only.
+                if pm_host == hm_host && pm_target == hm_target && (pm.read_only || !hm.read_only) {
+                    continue;
+                }
+                return Err(LaunchPlanViolation::UnapprovedMount {
+                    host_path: pm_host.to_path_buf(),
+                    reason: format!(
+                        "conflicts with authoritative host mount '{}' (read_only={})",
+                        hm.host_path, hm.read_only
+                    ),
+                });
+            }
+        }
+        effective.push(pm.clone());
+    }
+
+    // Host mounts are applied authoritatively last.
+    for hm in host_mounts {
+        effective.retain(|m| m.host_path != hm.host_path || m.target_path != hm.target_path);
+        effective.push(hm.clone());
+    }
+
+    Ok(effective)
+}
+
 /// Converts a protobuf `Permission` enum value into [`PluginPermission`].
 pub fn map_proto_permission(raw: i32) -> Option<PluginPermission> {
     match ProtoPermission::try_from(raw).ok()? {
@@ -352,5 +409,46 @@ mod tests {
                 permission: PluginPermission::Network
             }
         ));
+    }
+
+    #[test]
+    fn rejects_overlapping_or_rw_weakening_plugin_mount() {
+        let host_ro = LaunchPlanMount {
+            host_path: "/home/u/.local/share/rill-bridge/apps/demo".to_owned(),
+            target_path: "/home/u/.local/share/rill-bridge/apps/demo".to_owned(),
+            read_only: true,
+        };
+
+        // Plugin tries to mount exact same read-only host path as read-write -> rejected.
+        let rw_same = LaunchPlanMount {
+            read_only: false,
+            ..host_ro.clone()
+        };
+        assert!(resolve_effective_mounts(&[rw_same], std::slice::from_ref(&host_ro)).is_err());
+
+        // Plugin tries to mount a subdirectory inside host read-only app dir -> rejected.
+        let sub_rw = LaunchPlanMount {
+            host_path: "/home/u/.local/share/rill-bridge/apps/demo/bin".to_owned(),
+            target_path: "/home/u/.local/share/rill-bridge/apps/demo/bin".to_owned(),
+            read_only: false,
+        };
+        assert!(resolve_effective_mounts(&[sub_rw], std::slice::from_ref(&host_ro)).is_err());
+
+        // Plugin tries to mount parent directory covering host read-only app dir -> rejected.
+        let parent_rw = LaunchPlanMount {
+            host_path: "/home/u/.local/share/rill-bridge/apps".to_owned(),
+            target_path: "/home/u/.local/share/rill-bridge/apps".to_owned(),
+            read_only: false,
+        };
+        assert!(resolve_effective_mounts(&[parent_rw], std::slice::from_ref(&host_ro)).is_err());
+
+        // Identical read-only mount is accepted and host mount wins authoritatively.
+        let ok = resolve_effective_mounts(
+            std::slice::from_ref(&host_ro),
+            std::slice::from_ref(&host_ro),
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert!(ok[0].read_only);
     }
 }

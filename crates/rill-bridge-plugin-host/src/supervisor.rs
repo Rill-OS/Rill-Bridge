@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
@@ -427,19 +427,43 @@ impl PluginSupervisor {
             }
         };
 
-        // Step 5: Always drain plugin stderr with bounded line length so chatty plugins
-        // can never block on a full pipe or consume unbounded memory.
+        // Step 5: Always drain plugin stderr with bounded chunked reads so a line with
+        // no newline can never allocate unbounded memory or block the plugin pipe.
         if let Some(stderr) = child.stderr.take() {
             let log_id = id.clone();
             tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
                 const MAX_LINE_BYTES: usize = 4096;
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(mut line)) = lines.next_line().await {
-                    if line.len() > MAX_LINE_BYTES {
-                        line.truncate(MAX_LINE_BYTES);
-                        line.push_str("...[truncated]");
+                let mut reader = BufReader::new(stderr);
+                let mut line_buf = Vec::with_capacity(256);
+                let mut chunk = [0u8; 1024];
+                let mut truncated = false;
+                while let Ok(n) = reader.read(&mut chunk).await {
+                    if n == 0 {
+                        if !line_buf.is_empty() {
+                            let text = String::from_utf8_lossy(&line_buf);
+                            warn!(plugin = %log_id, stream = "stderr", "{text}");
+                        }
+                        break;
                     }
-                    warn!(plugin = %log_id, stream = "stderr", "{line}");
+                    for &byte in &chunk[..n] {
+                        if byte == b'\n' {
+                            if !line_buf.is_empty() {
+                                let text = String::from_utf8_lossy(&line_buf);
+                                if truncated {
+                                    warn!(plugin = %log_id, stream = "stderr", "{text}...[truncated]");
+                                } else {
+                                    warn!(plugin = %log_id, stream = "stderr", "{text}");
+                                }
+                                line_buf.clear();
+                            }
+                            truncated = false;
+                        } else if line_buf.len() < MAX_LINE_BYTES {
+                            line_buf.push(byte);
+                        } else {
+                            truncated = true;
+                        }
+                    }
                 }
             });
         }
