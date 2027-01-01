@@ -55,7 +55,7 @@ enum Commands {
         path: PathBuf,
     },
 
-    /// End-to-end installer command: inspect, prepare env, run installer in bwrap, discover & register app
+    /// End-to-end installer command: inspect, prepare env, run installer in canonical bwrap, discover & register app
     Install {
         installer: PathBuf,
         #[arg(long)]
@@ -63,6 +63,12 @@ enum Commands {
         /// Optional silent/extra arguments passed to the installer (e.g. --installer-arg /S)
         #[arg(long = "installer-arg")]
         installer_args: Vec<String>,
+        /// Explicitly allow replacing an existing installation with the same app id
+        #[arg(long)]
+        reinstall: bool,
+        /// Explicitly suppress Wine Mono/Gecko first-run download prompts
+        #[arg(long)]
+        disable_mono_gecko: bool,
         /// Disable launching the native rill-wine-setup progress dialog
         #[arg(long)]
         no_ui: bool,
@@ -899,11 +905,57 @@ fn emit_setup_event(events_path: &Path, ev: &serde_json::Value) {
     }
 }
 
+/// Moves initial Wine-created `AppData/{Roaming,Local}` entries from a newly created staging
+/// prefix into the native XDG AppFS directories without ever overwriting existing files,
+/// so `rill_appfs::apply_wine_user_layout` can then create clean symlinks.
+fn migrate_initial_wine_appdata_to_appfs(
+    staging_prefix: &Path,
+    layout: &rill_appfs::AppLayout,
+    wine_user: &str,
+) {
+    let appdata = staging_prefix
+        .join("drive_c")
+        .join("users")
+        .join(wine_user)
+        .join("AppData");
+    let move_tree = |src: &Path, dst: &Path| {
+        if !src.is_dir()
+            || src
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return;
+        }
+        let _ = std::fs::create_dir_all(dst);
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if to.exists() {
+                continue;
+            }
+            if std::fs::rename(&from, &to).is_err() {
+                continue;
+            }
+        }
+        if std::fs::read_dir(src).is_ok_and(|mut it| it.next().is_none()) {
+            let _ = std::fs::remove_dir(src);
+        }
+    };
+    move_tree(&appdata.join("Roaming"), &layout.data_dir.join("Roaming"));
+    move_tree(&appdata.join("Local"), &layout.data_dir.join("Local"));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_install_command(
     cli: &Cli,
     installer: PathBuf,
     id: Option<String>,
     installer_args: Vec<String>,
+    reinstall: bool,
+    disable_mono_gecko: bool,
     no_ui: bool,
     setup_ui_bin: Option<PathBuf>,
 ) -> BridgeResult<ExitCode> {
@@ -928,14 +980,32 @@ fn run_install_command(
         Some(raw) => AppId::parse(raw)?,
         None => AppId::parse(rill_bridge_api::derive_app_id_from_filename(&abs_installer))?,
     };
+
+    // Transactional duplicate protection: reject existing app_id unless --reinstall is passed.
+    let existing = service.info(&app_id).ok();
+    if existing.is_some() && !reinstall {
+        return Err(BridgeError::Internal {
+            message: format!(
+                "application '{}' is already installed; pass --reinstall to replace it",
+                app_id
+            ),
+        });
+    }
+
     let wine_bin = cli
         .wine_runner
         .clone()
         .unwrap_or_else(|| PathBuf::from("/usr/bin/wine"));
-    let prefix_dir = service
-        .paths()
-        .runtime_root(&runtime_id)
-        .join(app_id.as_str());
+    let runtimes_root = service.paths().runtime_root(&runtime_id);
+    let prefix_dir = runtimes_root.join(app_id.as_str());
+    if prefix_dir.exists() && !reinstall {
+        return Err(BridgeError::Internal {
+            message: format!(
+                "target prefix {} already exists; pass --reinstall to replace it",
+                prefix_dir.display()
+            ),
+        });
+    }
     let events_path = service
         .paths()
         .state_dir
@@ -953,7 +1023,6 @@ fn run_install_command(
     let _ = std::fs::remove_file(&cancel_path);
     let _ = std::fs::remove_file(&retry_path);
 
-    // Spawn native rill-wine-setup UI helper when available and not suppressed.
     let mut ui_child = if !no_ui
         && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some())
     {
@@ -975,10 +1044,6 @@ fn run_install_command(
         None
     };
 
-    let cleanup_incomplete = |prefix: &Path| {
-        let _ = std::fs::remove_dir_all(prefix);
-    };
-
     let data_home = service
         .paths()
         .data_dir
@@ -998,12 +1063,30 @@ fn run_install_command(
         .unwrap_or(&service.paths().cache_dir)
         .to_path_buf();
 
+    // Honest storage backend reporting: conventional wineboot init is `full_copy`, never `kernel_overlay`.
+    let storage_strategy = "full_copy";
+
     let mut attempt = 0u32;
     let max_attempts = if ui_child.is_some() { 2 } else { 1 };
     let (discovered, discovery_source, disc_meta, record, inst_elapsed_ms) = loop {
         attempt += 1;
         let _ = std::fs::remove_file(&cancel_path);
         let _ = std::fs::remove_file(&retry_path);
+
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let staging_dir = runtimes_root.join(format!(
+            ".staging-{}-{}-{}-{}",
+            app_id.as_str(),
+            std::process::id(),
+            ts_ms,
+            attempt
+        ));
+        let cleanup_staging = |dir: &Path| {
+            let _ = std::fs::remove_dir_all(dir);
+        };
 
         let init_start = std::time::Instant::now();
         emit_setup_event(
@@ -1014,7 +1097,7 @@ fn run_install_command(
             }),
         );
 
-        if let Err(e) = std::fs::create_dir_all(&prefix_dir) {
+        if let Err(e) = std::fs::create_dir_all(&staging_dir) {
             emit_setup_event(
                 &events_path,
                 &serde_json::json!({
@@ -1024,87 +1107,98 @@ fn run_install_command(
                     "reason": e.to_string(),
                 }),
             );
-            return Err(BridgeError::io("creating install prefix", e));
+            return Err(BridgeError::io("creating staging prefix", e));
         }
 
+        // Reuse the canonical Rill-Bridge bubblewrap sandbox builder.
+        // Always flush `wineserver -w` INSIDE the same bwrap PID namespace before exit so
+        // `--unshare-pid` never kills wineserver while it is writing `system.reg`/`user.reg`.
+        let wineserver_bin = wine_bin
+            .parent()
+            .map(|p| p.join("wineserver"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("wineserver"));
         let build_bwrap = |exe: &Path, extra_args: &[String]| -> std::process::Command {
-            let mut cmd = std::process::Command::new("bwrap");
-            cmd.args([
-                "--die-with-parent",
-                "--new-session",
-                "--unshare-pid",
-                "--unshare-ipc",
-                "--unshare-uts",
-                "--unshare-net",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--symlink",
-                "usr/bin",
-                "/bin",
-                "--symlink",
-                "usr/lib",
-                "/lib",
-                "--symlink",
-                "usr/lib",
-                "/lib64",
-                "--ro-bind-try",
-                "/etc",
-                "/etc",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
-                "--bind",
-            ])
-            .arg(&prefix_dir)
-            .arg(&prefix_dir)
-            .arg("--ro-bind")
-            .arg(&abs_installer)
-            .arg(&abs_installer);
+            let mut mounts = vec![
+                rill_bridge_proto::v1::LaunchPlanMount {
+                    host_path: staging_dir.to_string_lossy().into_owned(),
+                    target_path: staging_dir.to_string_lossy().into_owned(),
+                    read_only: false,
+                },
+                rill_bridge_proto::v1::LaunchPlanMount {
+                    host_path: abs_installer.to_string_lossy().into_owned(),
+                    target_path: abs_installer.to_string_lossy().into_owned(),
+                    read_only: true,
+                },
+            ];
             if let Some(root) = rill_bridge_plugin_host::runtime_install_root(&wine_bin) {
-                cmd.arg("--ro-bind").arg(&root).arg(&root);
+                let s = root.to_string_lossy().into_owned();
+                mounts.push(rill_bridge_proto::v1::LaunchPlanMount {
+                    host_path: s.clone(),
+                    target_path: s,
+                    read_only: true,
+                });
             }
-            // Bind Unified AppFS native data/cache dirs so AppData writes go straight to XDG.
             if let Ok(appfs_id) = rill_appfs::AppId::parse(app_id.as_str()) {
                 let app_data_root = data_home.join("rill-apps").join(appfs_id.as_str());
                 let app_cache_root = cache_home.join("rill-apps").join(appfs_id.as_str());
                 let _ = std::fs::create_dir_all(app_data_root.join("Roaming"));
                 let _ = std::fs::create_dir_all(app_data_root.join("Local"));
                 let _ = std::fs::create_dir_all(&app_cache_root);
-                cmd.arg("--bind").arg(&app_data_root).arg(&app_data_root);
-                cmd.arg("--bind").arg(&app_cache_root).arg(&app_cache_root);
-            }
-            cmd.args(["--ro-bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix"]);
-            if let Some(rt_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-                let rt_path = PathBuf::from(rt_dir);
-                if rt_path.is_dir()
-                    && let Some(wd) = std::env::var_os("WAYLAND_DISPLAY")
-                {
-                    let sock = rt_path.join(wd);
-                    if sock.exists() {
-                        cmd.arg("--ro-bind").arg(&sock).arg(&sock);
-                    }
+                for d in [&app_data_root, &app_cache_root] {
+                    let s = d.to_string_lossy().into_owned();
+                    mounts.push(rill_bridge_proto::v1::LaunchPlanMount {
+                        host_path: s.clone(),
+                        target_path: s,
+                        read_only: false,
+                    });
                 }
             }
-            cmd.arg("--")
-                .arg(&wine_bin)
-                .arg(exe)
-                .args(extra_args)
-                .env("WINEPREFIX", &prefix_dir)
-                .env("WINEDEBUG", "-all")
-                .env("WINEDLLOVERRIDES", "mscoree,mshtml=");
+            let mut perms = std::collections::BTreeSet::new();
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                perms.insert(rill_bridge_api::PluginPermission::DisplayWayland);
+            }
+            if std::env::var_os("DISPLAY").is_some() {
+                perms.insert(rill_bridge_api::PluginPermission::DisplayX11);
+            }
+            let mut cmd_args = vec![
+                "-c".to_owned(),
+                "wine=\"$1\"; ws=\"$2\"; shift 2; \"$wine\" \"$@\"; rc=$?; \"$ws\" -w >/dev/null 2>&1 || true; exit $rc".to_owned(),
+                "_".to_owned(),
+                wine_bin.to_string_lossy().into_owned(),
+                wineserver_bin.to_string_lossy().into_owned(),
+                exe.to_string_lossy().into_owned(),
+            ];
+            cmd_args.extend(extra_args.iter().cloned());
+
+            let bwrap_args = rill_bridge_plugin_host::build_app_bwrap_args_with_overlays(
+                Path::new("/bin/sh"),
+                &cmd_args,
+                &mounts,
+                &[],
+                &perms,
+                None,
+            );
+            let mut cmd = std::process::Command::new("bwrap");
+            cmd.arg("--die-with-parent")
+                .args(bwrap_args)
+                .env("WINEPREFIX", &staging_dir)
+                .env("WINEDEBUG", "-all");
+            if disable_mono_gecko {
+                cmd.env("WINEDLLOVERRIDES", "mscoree,mshtml=");
+            }
             cmd
         };
 
         let init_status = build_bwrap(Path::new("wineboot"), &["--init".to_owned()])
             .status()
-            .map_err(|e| BridgeError::LaunchFailed {
-                app_id: app_id.clone(),
-                message: format!("failed to run sandboxed wineboot --init: {e}"),
-                stderr: None,
+            .map_err(|e| {
+                cleanup_staging(&staging_dir);
+                BridgeError::LaunchFailed {
+                    app_id: app_id.clone(),
+                    message: format!("failed to run sandboxed wineboot --init: {e}"),
+                    stderr: None,
+                }
             })?;
         if !init_status.success() {
             emit_setup_event(
@@ -1116,7 +1210,7 @@ fn run_install_command(
                     "reason": format!("exit status {init_status}"),
                 }),
             );
-            cleanup_incomplete(&prefix_dir);
+            cleanup_staging(&staging_dir);
             return Err(BridgeError::LaunchFailed {
                 app_id,
                 message: format!("wineboot --init exited with {init_status}"),
@@ -1124,8 +1218,8 @@ fn run_install_command(
             });
         }
 
-        // Apply Unified AppFS symlink layout BEFORE running the installer so AppData/Roaming,
-        // AppData/Local, and AppData/Local/Temp map cleanly to XDG without legacy overwrite warnings.
+        // Safely migrate initial Wine-created AppData dirs from the brand-new staging prefix
+        // before applying Unified AppFS symlinks. Never overwrites existing user/app data.
         if let Ok(appfs_id) = rill_appfs::AppId::parse(app_id.as_str())
             && let Some(home) = std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
@@ -1144,8 +1238,15 @@ fn run_install_command(
                 .ok()
                 .filter(|u| !u.is_empty() && u != "Public" && u != "Default")
                 .unwrap_or_else(|| "user".to_owned());
-            let _ =
-                rill_appfs::apply_wine_user_layout(&layout, &user_dirs, &empty_grants, &wine_user);
+            migrate_initial_wine_appdata_to_appfs(&staging_dir, &layout, &wine_user);
+            let mut staged_layout = layout.clone();
+            staged_layout.runtime_compat_dir = staging_dir.clone();
+            let _ = rill_appfs::apply_wine_user_layout(
+                &staged_layout,
+                &user_dirs,
+                &empty_grants,
+                &wine_user,
+            );
         }
 
         emit_setup_event(
@@ -1157,10 +1258,9 @@ fn run_install_command(
             }),
         );
 
-        // Snapshot pre-install state across registry Uninstall keys, shortcuts, and Program Files.
-        let before_reg = parse_registry_uninstall_entries(&prefix_dir);
-        let before_links = collect_shortcut_targets(&prefix_dir);
-        let before_exes = collect_program_files_exes(&prefix_dir);
+        let before_reg = parse_registry_uninstall_entries(&staging_dir);
+        let before_links = collect_shortcut_targets(&staging_dir);
+        let before_exes = collect_program_files_exes(&staging_dir);
 
         let inst_start = std::time::Instant::now();
         emit_setup_event(
@@ -1169,7 +1269,7 @@ fn run_install_command(
                 "event": "clone_started",
                 "base_key": runtime_id.as_str(),
                 "target": app_id.as_str(),
-                "strategy": "kernel_overlay",
+                "strategy": storage_strategy,
             }),
         );
 
@@ -1183,10 +1283,13 @@ fn run_install_command(
         } else {
             build_bwrap(&abs_installer, &installer_args).spawn()
         }
-        .map_err(|e| BridgeError::LaunchFailed {
-            app_id: app_id.clone(),
-            message: format!("failed to launch sandboxed installer: {e}"),
-            stderr: None,
+        .map_err(|e| {
+            cleanup_staging(&staging_dir);
+            BridgeError::LaunchFailed {
+                app_id: app_id.clone(),
+                message: format!("failed to launch sandboxed installer: {e}"),
+                stderr: None,
+            }
         })?;
 
         let mut cancelled_by_user = false;
@@ -1204,6 +1307,9 @@ fn run_install_command(
                 Ok(Some(st)) => break st,
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
                 Err(e) => {
+                    let _ = inst_child.kill();
+                    let _ = inst_child.wait();
+                    cleanup_staging(&staging_dir);
                     return Err(BridgeError::LaunchFailed {
                         app_id,
                         message: format!("polling installer process: {e}"),
@@ -1228,9 +1334,8 @@ fn run_install_command(
                     "reason": reason,
                 }),
             );
-            cleanup_incomplete(&prefix_dir);
+            cleanup_staging(&staging_dir);
             if !cancelled_by_user && attempt < max_attempts && ui_child.is_some() {
-                // Allow a brief window for the user to click Retry in the native dialog.
                 let mut retry = false;
                 for _ in 0..100 {
                     if retry_path.exists() {
@@ -1257,13 +1362,10 @@ fn run_install_command(
             });
         }
 
-        // Layered executable & metadata discovery:
-        // 1. Windows Registry Uninstall keys (DisplayIcon / InstallLocation)
-        // 2. Start Menu / Desktop .lnk shortcuts
-        // 3. Program Files / Program Files (x86) executable diff
-        let after_reg = parse_registry_uninstall_entries(&prefix_dir);
-        let after_links = collect_shortcut_targets(&prefix_dir);
-        let after_exes = collect_program_files_exes(&prefix_dir);
+        // Layered executable & metadata discovery against the staging prefix.
+        let after_reg = parse_registry_uninstall_entries(&staging_dir);
+        let after_links = collect_shortcut_targets(&staging_dir);
+        let after_exes = collect_program_files_exes(&staging_dir);
 
         let mut disc_meta = InstalledAppMeta::default();
         let mut discovered_opt: Option<(PathBuf, &'static str)> = None;
@@ -1276,7 +1378,7 @@ fn run_install_command(
                 disc_meta = meta.clone();
             }
             if let Some(ref icon_win) = meta.display_icon
-                && let Some(p) = resolve_win_path_in_prefix(&prefix_dir, icon_win)
+                && let Some(p) = resolve_win_path_in_prefix(&staging_dir, icon_win)
                 && p.is_file()
                 && p.extension()
                     .and_then(|e| e.to_str())
@@ -1288,7 +1390,7 @@ fn run_install_command(
                 break;
             }
             if let Some(ref loc_win) = meta.install_location
-                && let Some(dir) = resolve_win_path_in_prefix(&prefix_dir, loc_win)
+                && let Some(dir) = resolve_win_path_in_prefix(&staging_dir, loc_win)
                 && dir.is_dir()
             {
                 let candidate = after_exes
@@ -1318,7 +1420,7 @@ fn run_install_command(
             }
         }
 
-        let Some((discovered, source)) = discovered_opt else {
+        let Some((staged_exe, source)) = discovered_opt else {
             emit_setup_event(
                 &events_path,
                 &serde_json::json!({
@@ -1328,7 +1430,7 @@ fn run_install_command(
                     "reason": "no installed executable discovered via registry, shortcuts, or Program Files",
                 }),
             );
-            cleanup_incomplete(&prefix_dir);
+            cleanup_staging(&staging_dir);
             return Err(BridgeError::LaunchFailed {
                 app_id,
                 message:
@@ -1338,36 +1440,60 @@ fn run_install_command(
             });
         };
 
-        let install_dir = discovered.parent().unwrap_or(&prefix_dir);
-        let exe_name = discovered
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_owned);
+        let rel_exe = staged_exe
+            .strip_prefix(&staging_dir)
+            .map_err(|_| BridgeError::Internal {
+                message: "discovered executable escaped staging prefix".to_owned(),
+            })?
+            .to_path_buf();
+        if reinstall && existing.is_some() {
+            let _ = service.remove(&app_id, &RemoveOptions { purge_data: true });
+        }
+        if prefix_dir.exists() {
+            cleanup_staging(&staging_dir);
+            return Err(BridgeError::Internal {
+                message: format!(
+                    "target prefix {} already exists; pass --reinstall to replace it",
+                    prefix_dir.display()
+                ),
+            });
+        }
+        std::fs::rename(&staging_dir, &prefix_dir).map_err(|e| {
+            cleanup_staging(&staging_dir);
+            BridgeError::io("committing staged prefix", e)
+        })?;
+
+        // Preserve original installed environment: register in place without copying Program Files.
+        let final_exe = prefix_dir.join(&rel_exe);
         let req = ImportRequest {
-            source_path: install_dir.to_path_buf(),
-            executable_rel: exe_name.map(PathBuf::from),
+            source_path: final_exe.clone(),
+            executable_rel: None,
             id: Some(app_id.clone()),
             name: disc_meta.display_name.clone(),
             version: disc_meta.display_version.clone(),
             runtime_id: Some(runtime_id),
-            copy_to_managed: true,
+            copy_to_managed: false,
             prepare_env: false,
         };
-        let record = service.import(req)?;
+        let mut record = service.import(req)?;
+        service.mark_runtime_env_ready(&record.id, &prefix_dir)?;
+        record.runtime_env_path = Some(prefix_dir.clone());
+        record.state = rill_bridge_api::AppState::Ready;
+
         let elapsed_ms = inst_start.elapsed().as_millis() as u64;
         emit_setup_event(
             &events_path,
             &serde_json::json!({
                 "event": "clone_completed",
                 "target": app_id.as_str(),
-                "strategy": "kernel_overlay",
+                "strategy": storage_strategy,
                 "files_cloned": 1,
                 "reflinked_files": 0,
                 "copied_files": 1,
                 "duration_ms": elapsed_ms,
             }),
         );
-        break (discovered, source, disc_meta, record, elapsed_ms);
+        break (final_exe, source, disc_meta, record, elapsed_ms);
     };
 
     let (desktop_path, icon_path) = write_desktop_entry_and_icon(
@@ -1589,6 +1715,8 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
             installer,
             id,
             installer_args,
+            reinstall,
+            disable_mono_gecko,
             no_ui,
             setup_ui_bin,
         } => run_install_command(
@@ -1596,6 +1724,8 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
             installer.clone(),
             id.clone(),
             installer_args.clone(),
+            *reinstall,
+            *disable_mono_gecko,
             *no_ui,
             setup_ui_bin.clone(),
         ),

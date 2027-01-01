@@ -528,6 +528,13 @@ impl BridgeService {
     /// Unregisters an application and optionally deletes Rill-managed files and runtime data.
     ///
     /// Never removes files outside Rill-managed directories (`apps_dir` and runtime root).
+    /// Persists `env_path` as the application's managed runtime environment and marks it Ready.
+    pub fn mark_runtime_env_ready(&self, id: &AppId, env_path: &Path) -> BridgeResult<()> {
+        self.registry
+            .update_state(id, AppState::Ready, Some(env_path))?;
+        Ok(())
+    }
+
     pub fn remove(&self, id: &AppId, options: &RemoveOptions) -> BridgeResult<RemovalResult> {
         let app = self.info(id)?;
         let mut removed_paths = Vec::new();
@@ -963,7 +970,7 @@ impl BridgeService {
                 target_path: dir_str,
                 read_only: true,
             });
-        } else if executable_path.is_absolute() {
+        } else if executable_path.is_absolute() && !executable_path.starts_with(&host_prefix_dir) {
             let exe_str = executable_path.to_string_lossy().into_owned();
             host_mounts.push(rill_bridge_proto::v1::LaunchPlanMount {
                 host_path: exe_str.clone(),
