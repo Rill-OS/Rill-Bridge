@@ -589,6 +589,42 @@ impl BridgeService {
             }
         }
 
+        // Clean up generated XDG desktop entry and icon files (never touches personal files).
+        let data_home = self.paths.data_dir.parent().unwrap_or(&self.paths.data_dir);
+        let desktop_file = data_home
+            .join("applications")
+            .join(format!("rill-app-{}.desktop", id.as_str()));
+        if desktop_file.is_file() {
+            if let Err(e) = fs::remove_file(&desktop_file) {
+                warnings.push(format!(
+                    "failed to remove desktop entry {}: {e}",
+                    desktop_file.display()
+                ));
+            } else {
+                removed_paths.push(desktop_file);
+            }
+        }
+        for size in ["256x256", "128x128", "64x64", "48x48", "scalable"] {
+            for ext in ["png", "ico", "svg"] {
+                let icon_file = data_home
+                    .join("icons")
+                    .join("hicolor")
+                    .join(size)
+                    .join("apps")
+                    .join(format!("rill-app-{}.{ext}", id.as_str()));
+                if icon_file.is_file() {
+                    if let Err(e) = fs::remove_file(&icon_file) {
+                        warnings.push(format!(
+                            "failed to remove icon {}: {e}",
+                            icon_file.display()
+                        ));
+                    } else {
+                        removed_paths.push(icon_file);
+                    }
+                }
+            }
+        }
+
         let removed_record = self.registry.delete(id)?;
         info!(app_id = %id, purged = options.purge_data, "unregistered application");
 
