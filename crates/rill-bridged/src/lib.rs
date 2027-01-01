@@ -501,6 +501,7 @@ impl BridgeHost for BridgeDaemon {
             let svc = self.inner.service.lock().expect("service mutex poisoned");
             svc.record_session(&session)
                 .map_err(|e| Status::internal(e.to_string()))?;
+            let _ = svc.mark_app_ready(&app_id, &host_prefix_dir);
         }
 
         self.inner.emit(

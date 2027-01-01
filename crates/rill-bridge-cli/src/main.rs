@@ -180,7 +180,7 @@ enum PluginCommands {
         manifest: PathBuf,
     },
 
-    /// Compute SHA-256 and approve a plugin's requested permissions in SQLite
+    /// Compute SHA-256 and approve a plugin's requested permissions and runners in SQLite
     Approve {
         /// Path to plugin.toml
         manifest: PathBuf,
@@ -188,6 +188,10 @@ enum PluginCommands {
         /// Plugin root directory containing the relative entrypoint
         #[arg(long)]
         plugin_dir: PathBuf,
+
+        /// Approved runner executable path(s) persisted for daemon launches
+        #[arg(long = "allow-runner")]
+        allow_runners: Vec<PathBuf>,
     },
 
     /// Launch an executable via an approved plugin's declarative LaunchPlan
@@ -746,14 +750,19 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
             PluginCommands::Approve {
                 manifest,
                 plugin_dir,
+                allow_runners,
             } => {
-                let approval = service.approve_plugin(manifest, plugin_dir)?;
+                let runners: std::collections::BTreeSet<PathBuf> =
+                    allow_runners.iter().cloned().collect();
+                let approval =
+                    service.approve_plugin_with_runners(manifest, plugin_dir, runners)?;
                 if cli.json {
                     print_json(&serde_json::json!({
                         "plugin_id": approval.plugin_id,
                         "plugin_version": approval.plugin_version,
                         "approved_sha256": approval.approved_sha256,
                         "approved_permissions": approval.approved_permissions,
+                        "approved_runners": approval.approved_runners,
                         "approved_at": approval.approved_at,
                     }))?;
                 } else {

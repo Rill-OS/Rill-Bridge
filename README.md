@@ -118,6 +118,11 @@ rill-bridge stop <session-id> --force
 rill-bridge remove my-app --purge-data
 ```
 
+## Documentation
+
+- [Unified Application Filesystem (Future Design Requirement)](docs/unified-app-filesystem.md) — planned cross-runtime logical filesystem layout (not implemented in `v0.1.0`).
+- [AGENTS.md](AGENTS.md) — architecture boundaries and engineering rules.
+
 ## Remaining Limitations
 
 - **Per-user daemon not implemented yet**: The CLI starts and stops supervised plugins per invocation; there is no long-running `rill-bridged` daemon yet.

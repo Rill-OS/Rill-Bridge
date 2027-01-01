@@ -515,6 +515,14 @@ impl BridgeService {
         self.registry.upsert_session(session)
     }
 
+    /// Marks an application `Ready` with its managed runtime environment path and updates
+    /// `last_launched_at`.
+    pub fn mark_app_ready(&self, app_id: &AppId, env_path: &Path) -> BridgeResult<()> {
+        self.registry
+            .update_state(app_id, AppState::Ready, Some(env_path))?;
+        self.registry.update_last_launched(app_id, Utc::now())
+    }
+
     /// Creates a [`PluginSupervisor`] rooted under this service's managed `state_dir`.
     pub fn plugin_supervisor(&self, policy: BackoffPolicy) -> BridgeResult<PluginSupervisor> {
         PluginSupervisor::new(self.paths.state_dir.join("plugins"), policy)
