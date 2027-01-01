@@ -272,14 +272,9 @@ enum AppfsCommands {
         rw: bool,
     },
     /// Revoke a previously granted personal user:// folder (takes effect on next launch)
-    Revoke {
-        id: String,
-        folder: String,
-    },
+    Revoke { id: String, folder: String },
     /// List active AppFS folder grants for an application
-    List {
-        id: String,
-    },
+    List { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1072,14 +1067,22 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
         Commands::Appfs { action } => {
             let service = build_service(&cli)?;
             match action {
-                AppfsCommands::Grant { id, folder, ro: _, rw } => {
+                AppfsCommands::Grant {
+                    id,
+                    folder,
+                    ro: _,
+                    rw,
+                } => {
                     let app_id = AppId::parse(id)?;
-                    let root = rill_appfs::LogicalRoot::parse_user_root(&folder).ok_or_else(
-                        || BridgeError::InvalidAppId {
+                    let root =
+                        rill_appfs::LogicalRoot::parse_user_root(folder).ok_or_else(|| {
+                            BridgeError::InvalidAppId {
                             value: folder.clone(),
-                            reason: "expected documents, downloads, desktop, pictures, videos, or music".to_owned(),
-                        },
-                    )?;
+                            reason:
+                                "expected documents, downloads, desktop, pictures, videos, or music"
+                                    .to_owned(),
+                        }
+                        })?;
                     let read_only = !rw;
                     service.set_appfs_folder_grant(&app_id, root, read_only, "cli")?;
                     if cli.json {
@@ -1103,12 +1106,15 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                 }
                 AppfsCommands::Revoke { id, folder } => {
                     let app_id = AppId::parse(id)?;
-                    let root = rill_appfs::LogicalRoot::parse_user_root(&folder).ok_or_else(
-                        || BridgeError::InvalidAppId {
+                    let root =
+                        rill_appfs::LogicalRoot::parse_user_root(folder).ok_or_else(|| {
+                            BridgeError::InvalidAppId {
                             value: folder.clone(),
-                            reason: "expected documents, downloads, desktop, pictures, videos, or music".to_owned(),
-                        },
-                    )?;
+                            reason:
+                                "expected documents, downloads, desktop, pictures, videos, or music"
+                                    .to_owned(),
+                        }
+                        })?;
                     let count = service.revoke_appfs_folder_grant(&app_id, root)?;
                     if cli.json {
                         println!(
@@ -1120,7 +1126,11 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                             })
                         );
                     } else {
-                        println!("Revoked {} from '{}' ({count} grant(s))", root.uri(), app_id);
+                        println!(
+                            "Revoked {} from '{}' ({count} grant(s))",
+                            root.uri(),
+                            app_id
+                        );
                     }
                 }
                 AppfsCommands::List { id } => {
@@ -1138,7 +1148,10 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                                 })
                             })
                             .collect();
-                        println!("{}", serde_json::json!({ "app_id": app_id.as_str(), "grants": items }));
+                        println!(
+                            "{}",
+                            serde_json::json!({ "app_id": app_id.as_str(), "grants": items })
+                        );
                     } else if grants.is_empty() {
                         println!("No active AppFS folder grants for '{app_id}'.");
                     } else {

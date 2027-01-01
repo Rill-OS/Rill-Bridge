@@ -206,7 +206,14 @@ pub fn build_app_bwrap_args(
     approved_permissions: &BTreeSet<PluginPermission>,
     home_dir: Option<&Path>,
 ) -> Vec<String> {
-    build_app_bwrap_args_with_overlays(command, app_args, mounts, &[], approved_permissions, home_dir)
+    build_app_bwrap_args_with_overlays(
+        command,
+        app_args,
+        mounts,
+        &[],
+        approved_permissions,
+        home_dir,
+    )
 }
 
 /// Extended variant of [`build_app_bwrap_args`] that also mounts host-validated

@@ -567,6 +567,7 @@ pub fn spawn_launch_plan_with_overlays(
             let lock_path = ov_root.join(".overlay.lock");
             if let Ok(lock_file) = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&lock_path)
@@ -578,7 +579,9 @@ pub fn spawn_launch_plan_with_overlays(
                     unsafe extern "C" {
                         fn flock(fd: i32, operation: i32) -> i32;
                     }
-                    let rc = unsafe { flock(fd, 2 /* LOCK_EX */ | 4 /* LOCK_NB */) };
+                    let rc = unsafe {
+                        flock(fd, 2 /* LOCK_EX */ | 4 /* LOCK_NB */)
+                    };
                     if rc != 0 {
                         return Err(BridgeError::LaunchFailed {
                             app_id: app_id.clone(),

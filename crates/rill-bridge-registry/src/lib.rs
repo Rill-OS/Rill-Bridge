@@ -1336,13 +1336,29 @@ mod tests {
         assert!(check.message.contains("schema v7"));
 
         let app_id = AppId::parse("docs-test").unwrap();
-        reg.set_appfs_folder_grant(&app_id, rill_appfs::LogicalRoot::UserDocuments, false, "test")
-            .unwrap();
-        reg.set_appfs_folder_grant(&app_id, rill_appfs::LogicalRoot::UserDownloads, true, "test")
-            .unwrap();
+        reg.set_appfs_folder_grant(
+            &app_id,
+            rill_appfs::LogicalRoot::UserDocuments,
+            false,
+            "test",
+        )
+        .unwrap();
+        reg.set_appfs_folder_grant(
+            &app_id,
+            rill_appfs::LogicalRoot::UserDownloads,
+            true,
+            "test",
+        )
+        .unwrap();
         let set = reg.appfs_grant_set_for_app(&app_id).unwrap();
-        assert_eq!(set.access_for(rill_appfs::LogicalRoot::UserDocuments), Some(false));
-        assert_eq!(set.access_for(rill_appfs::LogicalRoot::UserDownloads), Some(true));
+        assert_eq!(
+            set.access_for(rill_appfs::LogicalRoot::UserDocuments),
+            Some(false)
+        );
+        assert_eq!(
+            set.access_for(rill_appfs::LogicalRoot::UserDownloads),
+            Some(true)
+        );
         assert_eq!(set.access_for(rill_appfs::LogicalRoot::UserPictures), None);
         assert_eq!(
             reg.revoke_appfs_folder_grant(&app_id, rill_appfs::LogicalRoot::UserDocuments)
@@ -1350,8 +1366,14 @@ mod tests {
             1
         );
         let set2 = reg.appfs_grant_set_for_app(&app_id).unwrap();
-        assert_eq!(set2.access_for(rill_appfs::LogicalRoot::UserDocuments), None);
-        assert_eq!(set2.access_for(rill_appfs::LogicalRoot::UserDownloads), Some(true));
+        assert_eq!(
+            set2.access_for(rill_appfs::LogicalRoot::UserDocuments),
+            None
+        );
+        assert_eq!(
+            set2.access_for(rill_appfs::LogicalRoot::UserDownloads),
+            Some(true)
+        );
     }
 
     #[test]

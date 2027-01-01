@@ -27,9 +27,7 @@ use rill_bridge_wine::{WineConfig, WineRuntime};
 /// Resolves persistent kernel OverlayFS mounts for `prefix_dir` if the app uses
 /// a shared base (`<prefix>/.rill-overlay/lower_dir` metadata or manifest).
 /// Returns an empty `Vec` for conventional standalone prefixes.
-pub fn resolve_prefix_overlays(
-    prefix_dir: &Path,
-) -> Vec<rill_bridge_plugin_host::OverlayMount> {
+pub fn resolve_prefix_overlays(prefix_dir: &Path) -> Vec<rill_bridge_plugin_host::OverlayMount> {
     let ov_root = prefix_dir.join(".rill-overlay");
     let upper = ov_root.join("upper");
     let work = ov_root.join("work");
@@ -94,7 +92,8 @@ pub fn prepare_appfs_host_mounts(
             .ok()
             .filter(|u| !u.is_empty() && u != "Public" && u != "Default")
             .unwrap_or_else(|| "user".to_owned());
-        if let Err(e) = rill_appfs::apply_wine_user_layout(&layout, &user_dirs, grants, &wine_user) {
+        if let Err(e) = rill_appfs::apply_wine_user_layout(&layout, &user_dirs, grants, &wine_user)
+        {
             warn!(
                 app_id = %app_id,
                 error = %e,
@@ -544,19 +543,15 @@ impl BridgeService {
                     let plan = layout.uninstall_plan(true, true);
                     for p in plan.remove_paths {
                         // Only purge managed rill-apps dirs here (install/compat handled above).
-                        if p.starts_with(data_home.join("rill-apps"))
+                        if (p.starts_with(data_home.join("rill-apps"))
                             || p.starts_with(config_home.join("rill-apps"))
-                            || p.starts_with(cache_home.join("rill-apps"))
+                            || p.starts_with(cache_home.join("rill-apps")))
+                            && p.exists()
                         {
-                            if p.exists() {
-                                fs::remove_dir_all(&p).map_err(|e| {
-                                    BridgeError::io(
-                                        format!("removing appfs dir {}", p.display()),
-                                        e,
-                                    )
-                                })?;
-                                removed_paths.push(p);
-                            }
+                            fs::remove_dir_all(&p).map_err(|e| {
+                                BridgeError::io(format!("removing appfs dir {}", p.display()), e)
+                            })?;
+                            removed_paths.push(p);
                         }
                     }
                 }
