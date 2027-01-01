@@ -8,6 +8,7 @@ members = [
     "crates/rill-bridge-core",
     "crates/rill-bridge-cli",
     "crates/rill-bridge-conformance",
+    "crates/rill-bridge-plugin-host",
 ]
 
 [workspace.package]

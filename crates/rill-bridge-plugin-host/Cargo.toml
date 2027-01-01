@@ -1,0 +1,23 @@
+[package]
+name = "rill-bridge-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Lazy plugin supervisor, health monitoring, backoff/circuit breaker, and async job manager for Rill Bridge."
+
+[dependencies]
+chrono.workspace = true
+hyper-util.workspace = true
+rill-bridge-api.workspace = true
+rill-bridge-proto.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

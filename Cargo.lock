@@ -1001,6 +1001,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rill-bridge-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hyper-util",
+ "rill-bridge-api",
+ "rill-bridge-proto",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tower 0.4.13",
+ "tracing",
+]
+
+[[package]]
 name = "rill-bridge-proto"
 version = "0.1.0"
 dependencies = [
