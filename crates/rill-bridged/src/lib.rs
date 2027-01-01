@@ -4,13 +4,14 @@
 //! session reconciliation, `JobManager`, and lifecycle event stream over a
 //! same-user-verified Unix domain socket at `$XDG_RUNTIME_DIR/rill-bridge/bridge.sock`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use tokio::net::{UnixListener, UnixStream};
@@ -113,6 +114,54 @@ struct DaemonInner {
     plugin_dirs: Vec<PathBuf>,
     sandbox_mode: SandboxMode,
     events_tx: broadcast::Sender<LifecycleEvent>,
+    /// In-flight session IDs reserved atomically across async plugin startup/RPCs.
+    reserved_sessions: Mutex<HashSet<String>>,
+}
+
+/// RAII guard releasing an atomic session reservation on early return or panic.
+struct SessionReservationGuard {
+    inner: Arc<DaemonInner>,
+    session_id: String,
+}
+
+impl Drop for SessionReservationGuard {
+    fn drop(&mut self) {
+        self.inner
+            .reserved_sessions
+            .lock()
+            .expect("reserved_sessions mutex poisoned")
+            .remove(&self.session_id);
+    }
+}
+
+/// Acquires an exclusive non-blocking advisory lock (`flock`) to enforce single-instance
+/// daemon ownership of `bridge.sock`.
+fn acquire_instance_lock(lock_path: &Path) -> Result<File, String> {
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|e| {
+            format!(
+                "failed to open daemon lock file {}: {e}",
+                lock_path.display()
+            )
+        })?;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc != 0 {
+        return Err(format!(
+            "another rill-bridged instance holds lock '{}'",
+            lock_path.display()
+        ));
+    }
+    Ok(file)
 }
 
 impl DaemonInner {
@@ -175,6 +224,7 @@ impl BridgeDaemon {
                 plugin_dirs: config.plugin_dirs.clone(),
                 sandbox_mode: config.sandbox_mode,
                 events_tx,
+                reserved_sessions: Mutex::new(HashSet::new()),
             }),
         };
         Ok((daemon, summary))
@@ -346,13 +396,31 @@ impl BridgeHost for BridgeDaemon {
         } else {
             r.session_id
         };
+        rill_bridge_plugin_host::validate_session_id(&session_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        // Prevent duplicate active session IDs.
+        // Prevent duplicate active session IDs atomically across concurrent Launch RPCs.
         if existing_active.iter().any(|s| s.session_id == session_id) {
             return Err(Status::already_exists(format!(
                 "session '{session_id}' is already active"
             )));
         }
+        {
+            let mut reserved = self
+                .inner
+                .reserved_sessions
+                .lock()
+                .expect("reserved_sessions mutex poisoned");
+            if !reserved.insert(session_id.clone()) {
+                return Err(Status::already_exists(format!(
+                    "session '{session_id}' launch is already in progress"
+                )));
+            }
+        }
+        let _reservation = SessionReservationGuard {
+            inner: self.inner.clone(),
+            session_id: session_id.clone(),
+        };
 
         let discovered = self.inner.discover();
         let plugin = discovered.get(&app.runtime_id).ok_or_else(|| {
@@ -426,8 +494,9 @@ impl BridgeHost for BridgeDaemon {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let launch_resp = client
-            .launch(rill_bridge_proto::v1::LaunchRequest {
+        let launch_resp = tokio::time::timeout(
+            Duration::from_secs(15),
+            client.launch(rill_bridge_proto::v1::LaunchRequest {
                 session_id: session_id.clone(),
                 app_id: app_id.as_str().to_owned(),
                 executable_path: app.executable_path.to_string_lossy().into_owned(),
@@ -436,10 +505,12 @@ impl BridgeHost for BridgeDaemon {
                 env: extra_env.into_iter().collect(),
                 working_dir,
                 deadline_unix_ms: 0,
-            })
-            .await
-            .map_err(|s| Status::internal(format!("plugin Launch RPC failed: {s}")))?
-            .into_inner();
+            }),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("plugin Launch RPC timed out after 15s"))?
+        .map_err(|s| Status::internal(format!("plugin Launch RPC failed: {s}")))?
+        .into_inner();
 
         let plan = launch_resp
             .plan
@@ -484,17 +555,25 @@ impl BridgeHost for BridgeDaemon {
         });
 
         let log_path = state_dir.join("logs").join(format!("{session_id}.log"));
-        let session = rill_bridge_plugin_host::spawn_launch_plan(
-            &plan,
-            &policy,
-            &host_mounts,
-            Some(&log_path),
-            &session_id,
-            &app_id,
-            &app.runtime_id,
-            !r.no_scope,
-            sandbox_mode,
-        )
+        let use_scope = !r.no_scope;
+        let sid_owned = session_id.clone();
+        let app_id_owned = app_id.clone();
+        let rt_id_owned = app.runtime_id.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            rill_bridge_plugin_host::spawn_launch_plan(
+                &plan,
+                &policy,
+                &host_mounts,
+                Some(&log_path),
+                &sid_owned,
+                &app_id_owned,
+                &rt_id_owned,
+                use_scope,
+                sandbox_mode,
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(format!("launch worker panicked: {e}")))?
         .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
         {
@@ -763,12 +842,15 @@ where
         "reconciled sessions on daemon startup"
     );
 
-    if let Some(parent) = config.socket_path.parent()
+    let _instance_lock = if let Some(parent) = config.socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
+        Some(acquire_instance_lock(&parent.join("bridge.lock"))?)
+    } else {
+        None
+    };
     if config.socket_path.exists() {
         fs::remove_file(&config.socket_path)?;
     }

@@ -15,6 +15,69 @@ use crate::launch_plan::{LaunchPolicy, validate_launch_plan};
 use crate::sandbox::{build_app_bwrap_args, bwrap_available};
 use crate::supervisor::{SandboxMode, connect_unix_socket};
 
+/// Maximum size of a single per-session stderr log before rotating to `.1`.
+pub const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum number of bytes read back from stderr for an early-exit diagnostic error.
+pub const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+
+/// Validates a session ID so it can never cause path traversal in log or unit paths.
+pub fn validate_session_id(session_id: &str) -> BridgeResult<()> {
+    if session_id.is_empty() || session_id.len() > 128 {
+        return Err(BridgeError::Internal {
+            message: format!(
+                "invalid session ID '{session_id}': length must be between 1 and 128 characters"
+            ),
+        });
+    }
+    if session_id.contains("..") {
+        return Err(BridgeError::Internal {
+            message: format!("invalid session ID '{session_id}': must not contain '..'"),
+        });
+    }
+    let bytes = session_id.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(BridgeError::Internal {
+            message: format!(
+                "invalid session ID '{session_id}': must start with an ASCII letter or digit"
+            ),
+        });
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(BridgeError::Internal {
+            message: format!(
+                "invalid session ID '{session_id}': may only contain ASCII letters, digits, '-', '_', and '.'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Rotates `log_path` to `<log_path>.1` when it exceeds `MAX_LOG_BYTES`.
+fn rotate_log_if_needed(log_path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(log_path)
+        && meta.is_file()
+        && meta.len() > MAX_LOG_BYTES
+    {
+        let rotated = log_path.with_extension("log.1");
+        let _ = fs::rename(log_path, rotated);
+    }
+}
+
+/// Reads at most the tail `MAX_DIAGNOSTIC_BYTES` from a session log file.
+fn read_bounded_diagnostic(log_path: &Path) -> Option<String> {
+    let data = fs::read(log_path).ok()?;
+    let slice = if data.len() > MAX_DIAGNOSTIC_BYTES {
+        &data[data.len() - MAX_DIAGNOSTIC_BYTES..]
+    } else {
+        &data[..]
+    };
+    let text = String::from_utf8_lossy(slice).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
 /// Generates a deterministic, safe systemd scope unit name for a session ID.
 pub fn unit_name_for_session(session_id: &str) -> String {
     let sanitized: String = session_id
@@ -220,6 +283,9 @@ pub fn spawn_launch_plan(
     use_systemd_scope: bool,
     sandbox_mode: SandboxMode,
 ) -> BridgeResult<SessionRecord> {
+    // Validate session ID before constructing any log path or systemd unit name.
+    validate_session_id(session_id)?;
+
     // Validate ONLY plugin-supplied mounts/env/command/permissions against managed roots.
     validate_launch_plan(plan, policy).map_err(|violation| BridgeError::LaunchFailed {
         app_id: app_id.clone(),
@@ -249,7 +315,7 @@ pub fn spawn_launch_plan(
                 Path::new(&plan.command),
                 &plan.args,
                 &effective_mounts,
-                &policy.approved_permissions,
+                policy.approved_permissions(),
                 home.as_deref(),
             );
             ("bwrap".to_owned(), args)
@@ -260,7 +326,7 @@ pub fn spawn_launch_plan(
                 Path::new(&plan.command),
                 &plan.args,
                 &effective_mounts,
-                &policy.approved_permissions,
+                policy.approved_permissions(),
                 home.as_deref(),
             );
             ("bwrap".to_owned(), args)
@@ -311,7 +377,7 @@ pub fn spawn_launch_plan(
         }
     }
     if policy
-        .approved_permissions
+        .approved_permissions()
         .contains(&rill_bridge_api::PluginPermission::DisplayX11)
     {
         for key in ["DISPLAY", "XAUTHORITY"] {
@@ -321,14 +387,14 @@ pub fn spawn_launch_plan(
         }
     }
     if policy
-        .approved_permissions
+        .approved_permissions()
         .contains(&rill_bridge_api::PluginPermission::DisplayWayland)
         && let Some(val) = std::env::var_os("WAYLAND_DISPLAY")
     {
         cmd.env("WAYLAND_DISPLAY", val);
     }
     if policy
-        .approved_permissions
+        .approved_permissions()
         .contains(&rill_bridge_api::PluginPermission::Audio)
     {
         if let Some(val) = std::env::var_os("PULSE_SERVER") {
@@ -338,7 +404,7 @@ pub fn spawn_launch_plan(
             cmd.env("XDG_RUNTIME_DIR", val);
         }
     } else if policy
-        .approved_permissions
+        .approved_permissions()
         .contains(&rill_bridge_api::PluginPermission::DisplayWayland)
         && let Some(val) = std::env::var_os("XDG_RUNTIME_DIR")
     {
@@ -349,19 +415,24 @@ pub fn spawn_launch_plan(
         .stdin(Stdio::null())
         .stdout(Stdio::null());
 
-    // Capture stderr to a per-session log file so early crashes are visible and diagnosable.
+    // Capture stderr to a secure per-session log file (mode 0600, O_NOFOLLOW) with rotation.
     let owned_log_path = log_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("rill-session-{session_id}.log")));
     if let Some(parent) = owned_log_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    match OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&owned_log_path)
+    rotate_log_if_needed(&owned_log_path);
+
+    let mut log_opts = OpenOptions::new();
+    log_opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400000;
+        log_opts.mode(0o600).custom_flags(O_NOFOLLOW);
+    }
+    match log_opts.open(&owned_log_path) {
         Ok(file) => {
             cmd.stderr(Stdio::from(file));
         }
@@ -394,10 +465,7 @@ pub fn spawn_launch_plan(
     while probe_start.elapsed() < Duration::from_millis(120) {
         if let Ok(Some(status)) = child.try_wait() {
             if !status.success() {
-                let stderr = fs::read_to_string(&owned_log_path)
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                let stderr = read_bounded_diagnostic(&owned_log_path);
                 return Err(BridgeError::LaunchFailed {
                     app_id: app_id.clone(),
                     message: format!(
@@ -610,5 +678,25 @@ mod tests {
         };
         assert!(verify_session_identity(&pid_only).is_err());
         assert!(!stop_session(&pid_only, true).unwrap());
+    }
+
+    #[test]
+    fn rejects_path_traversal_session_ids() {
+        assert!(validate_session_id("valid-sess_1.0").is_ok());
+        for bad in [
+            "",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "-leading",
+            "has space",
+            "a..b",
+        ] {
+            assert!(
+                validate_session_id(bad).is_err(),
+                "expected {bad:?} to fail"
+            );
+        }
+        assert!(validate_session_id(&"a".repeat(129)).is_err());
     }
 }

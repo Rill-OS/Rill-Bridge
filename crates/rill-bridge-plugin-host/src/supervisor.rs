@@ -64,6 +64,8 @@ pub struct BackoffPolicy {
     pub max_failures: u32,
     pub failure_window: Duration,
     pub startup_timeout: Duration,
+    /// Per-RPC timeout for plugin `Handshake` and `Health` calls.
+    pub rpc_timeout: Duration,
     /// When `true` (default), `ensure_started` verifies SHA-256 and permission approval
     /// before executing any plugin binary.
     pub enforce_trust: bool,
@@ -79,6 +81,7 @@ impl Default for BackoffPolicy {
             max_failures: 3,
             failure_window: Duration::from_secs(60),
             startup_timeout: Duration::from_secs(5),
+            rpc_timeout: Duration::from_secs(15),
             enforce_trust: true,
             sandbox_mode: SandboxMode::Required,
         }
@@ -201,21 +204,32 @@ impl PluginSupervisor {
 
     /// Registers a plugin from its validated manifest **without** starting its process.
     ///
-    /// Allocates a dedicated per-plugin socket directory (`<runtime_dir>/<id>/plugin.sock`)
-    /// so no sandboxed plugin can touch or impersonate another plugin's socket.
+    /// If the plugin ID is already registered, the existing entry (including any live
+    /// process handle and backoff/failure history) is preserved so concurrent launches
+    /// reuse healthy plugins instead of clobbering them.
     pub fn register_manifest(
         &self,
         manifest: PluginManifest,
         plugin_dir: &Path,
     ) -> BridgeResult<()> {
         manifest.validate()?;
+        let id = manifest.id.clone();
+
+        // Fast path: preserve already-registered plugin process & backoff history.
+        {
+            let map = self.plugins.read().expect("plugins rwlock poisoned");
+            if map.contains_key(&id) {
+                return Ok(());
+            }
+        }
+
         let entrypoint = plugin_dir.join(&manifest.entrypoint);
-        let socket_dir = self.runtime_dir.join(manifest.id.as_str());
+        let socket_dir = self.runtime_dir.join(id.as_str());
         let socket_path = socket_dir.join("plugin.sock");
 
         let managed = ManagedPlugin {
             state: SupervisorState::Stopped,
-            manifest: manifest.clone(),
+            manifest,
             plugin_dir: plugin_dir.to_path_buf(),
             entrypoint,
             socket_dir,
@@ -227,7 +241,8 @@ impl PluginSupervisor {
         };
 
         let mut map = self.plugins.write().expect("plugins rwlock poisoned");
-        map.insert(manifest.id, Arc::new(AsyncMutex::new(managed)));
+        map.entry(id)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(managed)));
         Ok(())
     }
 
@@ -384,6 +399,16 @@ impl PluginSupervisor {
             }
         };
 
+        // Clear inherited host environment for plugin processes so secrets never leak.
+        cmd.env_clear();
+        for key in [
+            "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME",
+        ] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+
         let mut child = match cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -402,12 +427,18 @@ impl PluginSupervisor {
             }
         };
 
-        // Step 5: Always drain plugin stderr so chatty plugins can never block on a full pipe.
+        // Step 5: Always drain plugin stderr with bounded line length so chatty plugins
+        // can never block on a full pipe or consume unbounded memory.
         if let Some(stderr) = child.stderr.take() {
             let log_id = id.clone();
             tokio::spawn(async move {
+                const MAX_LINE_BYTES: usize = 4096;
                 let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                while let Ok(Some(mut line)) = lines.next_line().await {
+                    if line.len() > MAX_LINE_BYTES {
+                        line.truncate(MAX_LINE_BYTES);
+                        line.push_str("...[truncated]");
+                    }
                     warn!(plugin = %log_id, stream = "stderr", "{line}");
                 }
             });
@@ -448,8 +479,13 @@ impl PluginSupervisor {
             });
         }
 
-        match perform_handshake(&guard.socket_path).await {
-            Ok(negotiated) => {
+        match tokio::time::timeout(
+            self.policy.rpc_timeout,
+            perform_handshake(&guard.socket_path),
+        )
+        .await
+        {
+            Ok(Ok(negotiated)) => {
                 guard.negotiated_protocol_version = Some(negotiated);
                 guard.state = SupervisorState::Ready;
                 guard.last_error = None;
@@ -461,12 +497,29 @@ impl PluginSupervisor {
                 );
                 Ok(guard.socket_path.clone())
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 if let Some(mut c) = guard.child.take() {
                     let _ = c.kill().await;
+                    let _ = c.wait().await;
                 }
                 let state = guard.record_failure(&self.policy, err.clone());
                 warn!(plugin = %id, ?state, error = %err, "plugin handshake failed");
+                Err(BridgeError::RuntimeUnavailable {
+                    id: id.clone(),
+                    reason: err,
+                })
+            }
+            Err(_) => {
+                if let Some(mut c) = guard.child.take() {
+                    let _ = c.kill().await;
+                    let _ = c.wait().await;
+                }
+                let err = format!(
+                    "plugin handshake timed out after {:?}",
+                    self.policy.rpc_timeout
+                );
+                let state = guard.record_failure(&self.policy, err.clone());
+                warn!(plugin = %id, ?state, error = %err, "plugin handshake timed out");
                 Err(BridgeError::RuntimeUnavailable {
                     id: id.clone(),
                     reason: err,

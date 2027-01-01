@@ -1,9 +1,14 @@
 //! Host-side validation policy for plugin-supplied [`LaunchPlan`] messages.
 //!
-//! A sandboxed plugin MUST NOT be able to escape its sandbox by returning an arbitrary
-//! `command` (like `/bin/sh`), injecting `LD_PRELOAD`, requesting unapproved mounts, or
-//! asking for extra permissions. Every `LaunchPlan` passes through [`validate_launch_plan`]
-//! before the host ever builds a `bwrap` / `systemd-run` invocation.
+//! Security model:
+//! - **Exact runner allowlist**: `command` must be an absolute path in `approved_runners`.
+//! - **Strict environment allowlist**: only explicitly permitted, safe runtime variables
+//!   are accepted in `plan.env`; everything else (including `LD_PRELOAD`, `WINELOADER`,
+//!   `WINESERVER`, `WINEDLLPATH`, `GLIBC_TUNABLES`, etc.) is rejected.
+//! - **Separate plugin vs application permissions**: `app_permissions` governs what the
+//!   launched app may request, independently of permissions granted to the plugin itself.
+//! - **Authoritative mount roots**: plugin-supplied mounts must stay strictly inside
+//!   host-managed roots, with `target_path` matching `host_path`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,28 +16,21 @@ use std::path::{Path, PathBuf};
 use rill_bridge_api::{PluginPermission, ensure_within_managed_root};
 use rill_bridge_proto::v1::{LaunchPlan, Permission as ProtoPermission};
 
-/// Environment variable names that can hijack process loading or shell execution.
-const DANGEROUS_ENV_KEYS: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_AUDIT",
-    "LD_LIBRARY_PATH",
-    "LD_DEBUG",
-    "LD_DYNAMIC_WEAK",
-    "BASH_ENV",
-    "ENV",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "PS4",
-    "IFS",
-    "NODE_OPTIONS",
-    "PYTHONSTARTUP",
-    "PYTHONPATH",
-    "PERL5OPT",
-    "RUBYOPT",
-    "GCONV_PATH",
-    "WINELOADER",
-    "WINESERVER",
-    "WINEDLLPATH",
+/// Strict allowlist of environment variable names a plugin may set in `LaunchPlan.env`.
+///
+/// Anything outside this list is rejected by default (fail closed).
+pub const ALLOWED_PLUGIN_ENV_KEYS: &[&str] = &[
+    "WINEPREFIX",
+    "WINEDEBUG",
+    "WINEARCH",
+    "WINEDLLOVERRIDES",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "DXVK_LOG_LEVEL",
+    "VKD3D_DEBUG",
 ];
 
 /// Host-enforced allowlist and boundary policy applied to every plugin `LaunchPlan`.
@@ -41,23 +39,29 @@ pub struct LaunchPolicy {
     /// Exact runner executables permitted for this plugin (e.g. `/usr/bin/wine`).
     /// An empty allowlist denies every command (fail closed).
     pub approved_runners: BTreeSet<PathBuf>,
-    /// Permissions explicitly approved for this plugin in SQLite.
-    pub approved_permissions: BTreeSet<PluginPermission>,
-    /// Managed host directory roots that `LaunchPlanMount.host_path` entries must stay inside.
+    /// Permissions explicitly approved for the launched **application** sandbox.
+    pub app_permissions: BTreeSet<PluginPermission>,
+    /// Managed host directory roots that plugin-supplied `LaunchPlanMount.host_path`
+    /// entries must stay strictly inside.
     pub approved_mount_roots: Vec<PathBuf>,
 }
 
 impl LaunchPolicy {
     pub fn new(
         approved_runners: BTreeSet<PathBuf>,
-        approved_permissions: BTreeSet<PluginPermission>,
+        app_permissions: BTreeSet<PluginPermission>,
         approved_mount_roots: Vec<PathBuf>,
     ) -> Self {
         Self {
             approved_runners,
-            approved_permissions,
+            app_permissions,
             approved_mount_roots,
         }
+    }
+
+    /// Backwards-compatible alias exposing the approved application permissions.
+    pub fn approved_permissions(&self) -> &BTreeSet<PluginPermission> {
+        &self.app_permissions
     }
 }
 
@@ -66,7 +70,7 @@ impl LaunchPolicy {
 pub enum LaunchPlanViolation {
     EmptyCommand,
     UnapprovedRunner { command: PathBuf },
-    DangerousEnvVar { key: String },
+    ForbiddenEnvVar { key: String },
     InvalidEnvValue { key: String, reason: String },
     UnapprovedPermission { permission: PluginPermission },
     UnknownPermission { raw: i32 },
@@ -84,8 +88,11 @@ impl std::fmt::Display for LaunchPlanViolation {
                     command.display()
                 )
             }
-            Self::DangerousEnvVar { key } => {
-                write!(f, "LaunchPlan environment variable '{key}' is forbidden")
+            Self::ForbiddenEnvVar { key } => {
+                write!(
+                    f,
+                    "LaunchPlan environment variable '{key}' is not in the host allowlist"
+                )
             }
             Self::InvalidEnvValue { key, reason } => {
                 write!(
@@ -96,7 +103,7 @@ impl std::fmt::Display for LaunchPlanViolation {
             Self::UnapprovedPermission { permission } => {
                 write!(
                     f,
-                    "LaunchPlan requests unapproved permission '{permission}'"
+                    "LaunchPlan requests unapproved application permission '{permission}'"
                 )
             }
             Self::UnknownPermission { raw } => {
@@ -141,15 +148,31 @@ pub fn validate_launch_plan(
             });
         }
         let upper = key.to_ascii_uppercase();
-        if DANGEROUS_ENV_KEYS.contains(&upper.as_str()) {
-            return Err(LaunchPlanViolation::DangerousEnvVar { key: key.clone() });
+        if !ALLOWED_PLUGIN_ENV_KEYS.contains(&upper.as_str()) {
+            return Err(LaunchPlanViolation::ForbiddenEnvVar { key: key.clone() });
+        }
+        // Extra defense: WINEPREFIX, if supplied by plugin, must stay inside approved mount roots.
+        if upper == "WINEPREFIX" && !value.trim().is_empty() {
+            let prefix_path = Path::new(value);
+            let allowed = prefix_path.is_absolute()
+                && policy
+                    .approved_mount_roots
+                    .iter()
+                    .any(|root| ensure_within_managed_root(prefix_path, root).is_ok());
+            if !allowed {
+                return Err(LaunchPlanViolation::InvalidEnvValue {
+                    key: key.clone(),
+                    reason: "WINEPREFIX must be an absolute path inside an approved managed root"
+                        .to_owned(),
+                });
+            }
         }
     }
 
     for &raw_perm in &plan.requested_permissions {
         let perm = map_proto_permission(raw_perm)
             .ok_or(LaunchPlanViolation::UnknownPermission { raw: raw_perm })?;
-        if !policy.approved_permissions.contains(&perm) {
+        if !policy.app_permissions.contains(&perm) {
             return Err(LaunchPlanViolation::UnapprovedPermission { permission: perm });
         }
     }
@@ -172,7 +195,6 @@ pub fn validate_launch_plan(
                 reason: "host_path is outside all approved mount roots".to_owned(),
             });
         }
-        // Prevent mounting an approved file over /usr/bin/wine, /lib, /etc, etc.
         if !mount.target_path.trim().is_empty() && Path::new(&mount.target_path) != host_path {
             return Err(LaunchPlanViolation::UnapprovedMount {
                 host_path: host_path.to_path_buf(),
@@ -257,20 +279,39 @@ mod tests {
     }
 
     #[test]
-    fn refuses_ld_preload_env_injection() {
+    fn refuses_unlisted_env_vars_including_ld_preload_and_wine_hijacks() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut plan = base_plan();
-        plan.env
-            .insert("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned());
-
-        let err = validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err();
-        assert!(
-            matches!(err, LaunchPlanViolation::DangerousEnvVar { ref key } if key == "LD_PRELOAD")
-        );
+        for key in [
+            "LD_PRELOAD",
+            "WINELOADER",
+            "WINESERVER",
+            "WINEDLLPATH",
+            "GLIBC_TUNABLES",
+            "PYTHONHOME",
+            "ARBITRARY_SECRET",
+        ] {
+            let mut plan = base_plan();
+            plan.env.insert(key.to_owned(), "/tmp/evil".to_owned());
+            let err = validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err();
+            assert!(
+                matches!(err, LaunchPlanViolation::ForbiddenEnvVar { key: ref k } if k == key),
+                "expected {key} to be rejected"
+            );
+        }
     }
 
     #[test]
-    fn refuses_unapproved_mount_outside_managed_root() {
+    fn refuses_wineprefix_outside_managed_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plan = base_plan();
+        plan.env
+            .insert("WINEPREFIX".to_owned(), "/home/user/.ssh".to_owned());
+        let err = validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err();
+        assert!(matches!(err, LaunchPlanViolation::InvalidEnvValue { .. }));
+    }
+
+    #[test]
+    fn refuses_unapproved_mount_and_remapping() {
         let tmp = tempfile::tempdir().unwrap();
         let mut plan = base_plan();
         plan.mounts.push(LaunchPlanMount {
@@ -278,9 +319,23 @@ mod tests {
             target_path: "/etc/shadow".to_owned(),
             read_only: true,
         });
+        assert!(matches!(
+            validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err(),
+            LaunchPlanViolation::UnapprovedMount { .. }
+        ));
 
-        let err = validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err();
-        assert!(matches!(err, LaunchPlanViolation::UnapprovedMount { .. }));
+        let fake_runner = tmp.path().join("fake-wine");
+        std::fs::write(&fake_runner, b"not wine").unwrap();
+        let mut remap = base_plan();
+        remap.mounts.push(LaunchPlanMount {
+            host_path: fake_runner.to_string_lossy().into_owned(),
+            target_path: "/usr/bin/wine".to_owned(),
+            read_only: true,
+        });
+        assert!(matches!(
+            validate_launch_plan(&remap, &base_policy(tmp.path())).unwrap_err(),
+            LaunchPlanViolation::UnapprovedMount { .. }
+        ));
     }
 
     #[test]
@@ -297,36 +352,5 @@ mod tests {
                 permission: PluginPermission::Network
             }
         ));
-    }
-
-    #[test]
-    fn refuses_mount_remapping_over_approved_runner() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_runner = tmp.path().join("fake-wine");
-        std::fs::write(&fake_runner, b"not wine").unwrap();
-
-        let mut plan = base_plan();
-        plan.mounts.push(LaunchPlanMount {
-            host_path: fake_runner.to_string_lossy().into_owned(),
-            target_path: "/usr/bin/wine".to_owned(),
-            read_only: true,
-        });
-
-        let err = validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err();
-        assert!(matches!(err, LaunchPlanViolation::UnapprovedMount { .. }));
-    }
-
-    #[test]
-    fn refuses_wine_hijack_env_vars() {
-        let tmp = tempfile::tempdir().unwrap();
-        for key in ["WINELOADER", "WINESERVER", "WINEDLLPATH"] {
-            let mut plan = base_plan();
-            plan.env.insert(key.to_owned(), "/tmp/evil".to_owned());
-            let err = validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err();
-            assert!(
-                matches!(err, LaunchPlanViolation::DangerousEnvVar { key: ref k } if k == key),
-                "expected {key} to be rejected"
-            );
-        }
     }
 }
