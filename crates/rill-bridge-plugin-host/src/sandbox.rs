@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rill_bridge_api::PluginPermission;
 use rill_bridge_proto::v1::LaunchPlanMount;
@@ -57,6 +57,32 @@ pub fn bwrap_available() -> bool {
     std::env::split_paths(&path_var).any(|dir| dir.join("bwrap").is_file())
 }
 
+/// Computes the read-only runtime installation root to bind-mount for an approved
+/// runner executable located outside `/usr` (e.g. `<prefix>/bin/wine` -> `<prefix>`).
+///
+/// Returns `None` for runners already visible through the base `/usr` mount or for
+/// relative/shallow paths (never mounts `/` or top-level directories blindly).
+pub fn runtime_install_root(runner: &Path) -> Option<PathBuf> {
+    if !runner.is_absolute() {
+        return None;
+    }
+    let canonical = fs::canonicalize(runner).unwrap_or_else(|_| runner.to_path_buf());
+    if canonical.starts_with("/usr/") {
+        return None;
+    }
+    let parent = canonical.parent()?;
+    let root = if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    };
+    // Refuse '/' and shallow top-level directories (e.g. '/home', '/opt').
+    if root.components().count() < 4 {
+        return None;
+    }
+    root.is_dir().then(|| root.to_path_buf())
+}
+
 /// Builds an explicit `bwrap` argument list for running a plugin inside a sandbox
 /// tailored strictly to its approved permissions.
 pub fn build_bwrap_args(
@@ -65,6 +91,29 @@ pub fn build_bwrap_args(
     plugin_dir: &Path,
     approved_permissions: &BTreeSet<PluginPermission>,
     home_dir: Option<&Path>,
+) -> Vec<String> {
+    build_bwrap_args_with_options(
+        entrypoint,
+        socket_path,
+        plugin_dir,
+        approved_permissions,
+        home_dir,
+        &[],
+        &[],
+    )
+}
+
+/// Extended variant of [`build_bwrap_args`] that also attaches read-only host mounts
+/// (for approved external runtime installations such as custom Wine prefixes) and
+/// explicit host-validated CLI arguments passed to the plugin entrypoint.
+pub fn build_bwrap_args_with_options(
+    entrypoint: &Path,
+    socket_path: &Path,
+    plugin_dir: &Path,
+    approved_permissions: &BTreeSet<PluginPermission>,
+    home_dir: Option<&Path>,
+    extra_ro_mounts: &[PathBuf],
+    extra_plugin_args: &[String],
 ) -> Vec<String> {
     let mut args = vec![
         "--die-with-parent".to_owned(),
@@ -84,6 +133,12 @@ pub fn build_bwrap_args(
     // Plugin directory is mounted read-only.
     let plugin_str = plugin_dir.to_string_lossy().into_owned();
     args.extend(["--ro-bind".to_owned(), plugin_str.clone(), plugin_str]);
+
+    // Approved external runtime installations (e.g. Rill-Wine dev builds) are mounted read-only.
+    for mount_path in extra_ro_mounts {
+        let p = mount_path.to_string_lossy().into_owned();
+        args.extend(["--ro-bind".to_owned(), p.clone(), p]);
+    }
 
     // Only the socket parent directory is mounted writable for gRPC-over-UDS IPC.
     if let Some(sock_parent) = socket_path.parent()
@@ -114,6 +169,7 @@ pub fn build_bwrap_args(
     args.push(entrypoint.to_string_lossy().into_owned());
     args.push("--socket".to_owned());
     args.push(socket_path.to_string_lossy().into_owned());
+    args.extend(extra_plugin_args.iter().cloned());
     args
 }
 
@@ -219,6 +275,24 @@ pub fn build_app_bwrap_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_install_root_handles_usr_shallow_and_custom_prefix() {
+        assert_eq!(runtime_install_root(Path::new("/usr/bin/wine")), None);
+        assert_eq!(runtime_install_root(Path::new("wine")), None);
+        assert_eq!(runtime_install_root(Path::new("/opt/wine")), None);
+        // Existing directory check: use a deep temp dir with bin/wine
+        let base = std::env::temp_dir()
+            .join("rill-bridge-test-prefix-unit")
+            .join("rill-wine-11.23");
+        let bin = base.join("bin");
+        let _ = fs::create_dir_all(&bin);
+        let runner = bin.join("wine");
+        let _ = fs::write(&runner, b"");
+        let got = runtime_install_root(&runner);
+        assert_eq!(got.as_deref(), Some(base.as_path()));
+        let _ = fs::remove_dir_all(base.parent().unwrap());
+    }
 
     #[test]
     fn default_sandbox_denies_network_gpu_and_home() {

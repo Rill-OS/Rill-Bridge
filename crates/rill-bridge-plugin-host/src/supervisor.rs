@@ -31,7 +31,7 @@ use rill_bridge_proto::v1::{
 use rill_bridge_proto::{PROTOCOL_VERSION_CURRENT, PROTOCOL_VERSION_MIN_SUPPORTED};
 use rill_bridge_registry::PluginApproval;
 
-use crate::sandbox::{build_bwrap_args, bwrap_available};
+use crate::sandbox::{build_bwrap_args_with_options, bwrap_available, runtime_install_root};
 use crate::trust::{TrustViolation, verify_plugin_trust};
 
 /// Supervisor lifecycle state for a single plugin.
@@ -121,6 +121,7 @@ struct ManagedPlugin {
     socket_path: PathBuf,
     state: SupervisorState,
     child: Option<Child>,
+    active_runner: Option<PathBuf>,
     negotiated_protocol_version: Option<u32>,
     failure_timestamps: Vec<Instant>,
     last_error: Option<String>,
@@ -235,6 +236,7 @@ impl PluginSupervisor {
             socket_dir,
             socket_path,
             child: None,
+            active_runner: None,
             negotiated_protocol_version: None,
             failure_timestamps: Vec::new(),
             last_error: None,
@@ -294,9 +296,51 @@ impl PluginSupervisor {
             });
         }
 
+        // Deterministically select an approved runner for the Wine plugin (never unapproved).
+        let approved_runners: BTreeSet<PathBuf> = approval
+            .map(|a| a.approved_runners.clone())
+            .unwrap_or_default();
+        let selected_wine_runner: Option<PathBuf> = if id.as_str() == "wine" {
+            let env_choice = std::env::var_os("RILL_BRIDGE_WINE_RUNNER")
+                .map(PathBuf::from)
+                .filter(|p| approved_runners.contains(p));
+            env_choice
+                .or_else(|| {
+                    approved_runners
+                        .iter()
+                        .find(|p| p.is_absolute() && !p.starts_with("/usr/"))
+                        .cloned()
+                })
+                .or_else(|| approved_runners.iter().next().cloned())
+        } else {
+            None
+        };
+
         if guard.state == SupervisorState::Ready && guard.is_child_alive() {
-            return Ok(guard.socket_path.clone());
+            if selected_wine_runner == guard.active_runner {
+                return Ok(guard.socket_path.clone());
+            }
+            // Approved Wine runner selection changed — restart plugin cleanly.
+            if let Some(mut old_child) = guard.child.take() {
+                let _ = old_child.start_kill();
+                let _ = old_child.wait().await;
+            }
+            guard.active_runner = None;
         }
+
+        let extra_ro_mounts: Vec<PathBuf> = approved_runners
+            .iter()
+            .filter_map(|runner| runtime_install_root(runner))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let extra_plugin_args: Vec<String> = match &selected_wine_runner {
+            Some(runner) => vec![
+                "--wine-runner".to_owned(),
+                runner.to_string_lossy().into_owned(),
+            ],
+            None => Vec::new(),
+        };
 
         guard.state = SupervisorState::Starting;
 
@@ -360,24 +404,28 @@ impl PluginSupervisor {
                         reason: err,
                     });
                 }
-                let args = build_bwrap_args(
+                let args = build_bwrap_args_with_options(
                     &guard.entrypoint,
                     &guard.socket_path,
                     &guard.plugin_dir,
                     &approved_permissions,
                     std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                    &extra_ro_mounts,
+                    &extra_plugin_args,
                 );
                 let mut c = Command::new("bwrap");
                 c.args(args);
                 c
             }
             SandboxMode::IfAvailable if bwrap_available() => {
-                let args = build_bwrap_args(
+                let args = build_bwrap_args_with_options(
                     &guard.entrypoint,
                     &guard.socket_path,
                     &guard.plugin_dir,
                     &approved_permissions,
                     std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                    &extra_ro_mounts,
+                    &extra_plugin_args,
                 );
                 let mut c = Command::new("bwrap");
                 c.args(args);
@@ -390,11 +438,13 @@ impl PluginSupervisor {
                 );
                 let mut c = Command::new(&guard.entrypoint);
                 c.arg("--socket").arg(&guard.socket_path);
+                c.args(&extra_plugin_args);
                 c
             }
             SandboxMode::Disabled => {
                 let mut c = Command::new(&guard.entrypoint);
                 c.arg("--socket").arg(&guard.socket_path);
+                c.args(&extra_plugin_args);
                 c
             }
         };
@@ -469,6 +519,7 @@ impl PluginSupervisor {
         }
 
         guard.child = Some(child);
+        guard.active_runner = selected_wine_runner;
 
         // Step 6: Wait for socket and perform gRPC handshake.
         let start = Instant::now();

@@ -735,6 +735,20 @@ impl BridgeService {
             target_path: prefix_str,
             read_only: false,
         });
+        // Mount approved external runtime install roots (e.g. custom Rill-Wine prefixes) read-only.
+        let runtime_roots: std::collections::BTreeSet<PathBuf> = policy
+            .approved_runners
+            .iter()
+            .filter_map(|r| rill_bridge_plugin_host::runtime_install_root(r))
+            .collect();
+        for root in runtime_roots {
+            let root_str = root.to_string_lossy().into_owned();
+            host_mounts.push(rill_bridge_proto::v1::LaunchPlanMount {
+                host_path: root_str.clone(),
+                target_path: root_str,
+                read_only: true,
+            });
+        }
 
         let log_path = self
             .paths
