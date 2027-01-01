@@ -65,7 +65,6 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          fail-on-warnings: false
 
       - name: Policy & advisory check (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
