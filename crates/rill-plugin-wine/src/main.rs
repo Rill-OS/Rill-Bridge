@@ -31,7 +31,7 @@ use rill_bridge_proto::v1::{
 use rill_bridge_proto::{
     PROTOCOL_VERSION_CURRENT, PROTOCOL_VERSION_MIN_SUPPORTED, negotiate_protocol_version,
 };
-use rill_bridge_wine::{WineConfig, WineRuntime};
+use rill_bridge_wine::{WineConfig, WineRuntime, resolve_executable};
 
 #[derive(Debug, Parser)]
 #[command(name = "rill-plugin-wine", version)]
@@ -138,8 +138,15 @@ impl RuntimeCore for WinePlugin {
             });
         }
 
+        let resolved_runner = resolve_executable(&self.runner_path).ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "Wine executable '{}' not found in PATH",
+                self.runner_path.display()
+            ))
+        })?;
+
         let plan = LaunchPlan {
-            command: self.runner_path.to_string_lossy().into_owned(),
+            command: resolved_runner.to_string_lossy().into_owned(),
             args,
             env,
             working_dir: req.working_dir,
