@@ -24,6 +24,85 @@ use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
 use rill_bridge_registry::{AppPolicy, PluginApproval, SqliteRegistry};
 use rill_bridge_wine::{WineConfig, WineRuntime};
 
+/// Prepares Unified Application Filesystem v1 (`rill-appfs`) directories and
+/// host-controlled bind mounts for an application launch.
+///
+/// Security invariants:
+/// - Standard `AppData/Roaming` -> `$XDG_DATA_HOME/rill-apps/<id>/Roaming`
+/// - Standard `AppData/Local` -> `$XDG_DATA_HOME/rill-apps/<id>/Local`
+/// - `AppData/Local/Temp` -> `$XDG_CACHE_HOME/rill-apps/<id>`
+/// - Only explicitly granted `user://` folders are mounted or symlinked;
+///   ungranted folders and unrestricted `$HOME` are never exposed.
+/// - Existing non-empty directories in legacy prefixes are preserved (logged, never deleted).
+pub fn prepare_appfs_host_mounts(
+    app_id: &AppId,
+    runtime_id: &RuntimeId,
+    paths: &BridgePaths,
+    grants: &rill_appfs::GrantSet,
+) -> BridgeResult<Vec<rill_bridge_proto::v1::LaunchPlanMount>> {
+    let Ok(appfs_id) = rill_appfs::AppId::parse(app_id.as_str()) else {
+        return Ok(Vec::new());
+    };
+    let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    else {
+        return Ok(Vec::new());
+    };
+    let data_home = paths.data_dir.parent().unwrap_or(&paths.data_dir);
+    let config_home = paths.config_dir.parent().unwrap_or(&paths.config_dir);
+    let cache_home = paths.cache_dir.parent().unwrap_or(&paths.cache_dir);
+    let user_dirs = rill_appfs::resolve_user_dirs(&home, Some(config_home));
+    let layout = rill_appfs::resolve_app_layout(
+        &appfs_id,
+        runtime_id.as_str(),
+        data_home,
+        config_home,
+        cache_home,
+    )
+    .map_err(|e| BridgeError::Internal {
+        message: format!("rill-appfs layout resolution failed: {e}"),
+    })?;
+
+    if runtime_id.as_str() == "wine" {
+        let wine_user = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty() && u != "Public" && u != "Default")
+            .unwrap_or_else(|| "user".to_owned());
+        if let Err(e) = rill_appfs::apply_wine_user_layout(&layout, &user_dirs, grants, &wine_user) {
+            warn!(
+                app_id = %app_id,
+                error = %e,
+                "preserving existing prefix layout without overwriting user data"
+            );
+        }
+    }
+
+    let specs = rill_appfs::build_app_mounts(&layout, &user_dirs, grants).map_err(|e| {
+        BridgeError::Internal {
+            message: format!("rill-appfs mount validation failed: {e}"),
+        }
+    })?;
+
+    // AppInstall is already mounted read-only by the caller; emit data/config/cache + granted user://.
+    let mut out = Vec::new();
+    for spec in specs {
+        if spec.logical_root == rill_appfs::LogicalRoot::AppInstall {
+            continue;
+        }
+        if !spec.host_path.exists() {
+            continue;
+        }
+        let path_str = spec.host_path.to_string_lossy().into_owned();
+        out.push(rill_bridge_proto::v1::LaunchPlanMount {
+            host_path: path_str.clone(),
+            target_path: path_str,
+            read_only: spec.read_only,
+        });
+    }
+    Ok(out)
+}
+
 /// Configuration for initializing [`BridgeService`].
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
@@ -748,6 +827,14 @@ impl BridgeService {
                 target_path: root_str,
                 read_only: true,
             });
+        }
+
+        // Attach Unified Application Filesystem v1 mounts (Local/Roaming AppData, cache, and any granted user://).
+        let grants = rill_appfs::GrantSet::default();
+        if let Ok(appfs_mounts) =
+            prepare_appfs_host_mounts(app_id, &runtime_id, &self.paths, &grants)
+        {
+            host_mounts.extend(appfs_mounts);
         }
 
         let log_path = self

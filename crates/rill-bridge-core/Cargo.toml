@@ -9,6 +9,7 @@ description = "Runtime orchestration and application lifecycle management for Ri
 
 [dependencies]
 chrono.workspace = true
+rill-appfs = { path = "../../../Rill-Wine/crates/rill-appfs" }
 rill-bridge-api.workspace = true
 rill-bridge-plugin-host.workspace = true
 rill-bridge-proto.workspace = true
