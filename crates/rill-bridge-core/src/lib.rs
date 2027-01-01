@@ -485,13 +485,14 @@ impl BridgeService {
                     id: runtime_id.clone(),
                     reason: e,
                 })?;
+        let host_prefix_dir = self.paths.runtime_root(&runtime_id).join(app_id.as_str());
         let mut client = RuntimeCoreClient::new(channel);
         let resp = client
             .launch(ProtoLaunchRequest {
                 session_id: session_id.to_owned(),
                 app_id: app_id.as_str().to_owned(),
                 executable_path: executable_path.to_string_lossy().into_owned(),
-                runtime_env_path: String::new(),
+                runtime_env_path: host_prefix_dir.to_string_lossy().into_owned(),
                 args: args.to_vec(),
                 env: Default::default(),
                 working_dir: String::new(),
@@ -505,15 +506,38 @@ impl BridgeService {
             })?
             .into_inner();
 
-        let plan = resp.plan.ok_or_else(|| BridgeError::Internal {
+        let mut plan = resp.plan.ok_or_else(|| BridgeError::Internal {
             message: format!("plugin '{runtime_id}' LaunchResponse did not include a LaunchPlan"),
         })?;
 
-        let policy = LaunchPolicy::new(
-            approved_runners,
-            approved_permissions,
-            vec![self.paths.apps_dir.clone(), self.paths.runtimes_dir.clone()],
-        );
+        // Host enforces the executable and per-app prefix mounts from its own records
+        // so an exe in e.g. ~/Downloads is visible read-only inside the app sandbox.
+        let mut mount_roots = vec![self.paths.apps_dir.clone(), self.paths.runtimes_dir.clone()];
+        if let Some(exe_parent) = executable_path.parent()
+            && !exe_parent.as_os_str().is_empty()
+        {
+            mount_roots.push(exe_parent.to_path_buf());
+        }
+        let exe_str = executable_path.to_string_lossy().into_owned();
+        if executable_path.is_absolute() && !plan.mounts.iter().any(|m| m.host_path == exe_str) {
+            plan.mounts.push(rill_bridge_proto::v1::LaunchPlanMount {
+                host_path: exe_str.clone(),
+                target_path: exe_str,
+                read_only: true,
+            });
+        }
+        if host_prefix_dir.exists() {
+            let prefix_str = host_prefix_dir.to_string_lossy().into_owned();
+            if !plan.mounts.iter().any(|m| m.host_path == prefix_str) {
+                plan.mounts.push(rill_bridge_proto::v1::LaunchPlanMount {
+                    host_path: prefix_str.clone(),
+                    target_path: prefix_str,
+                    read_only: false,
+                });
+            }
+        }
+
+        let policy = LaunchPolicy::new(approved_runners, approved_permissions, mount_roots);
         let session = spawn_launch_plan(
             &plan,
             &policy,

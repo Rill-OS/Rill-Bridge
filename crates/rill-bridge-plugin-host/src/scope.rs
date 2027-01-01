@@ -165,6 +165,51 @@ pub fn spawn_launch_plan(
         c
     };
 
+    // Scrub the inherited host environment so secrets/API keys never leak into apps.
+    // Pass only a minimal safe baseline plus permission-gated display/audio variables.
+    cmd.env_clear();
+    for key in [
+        "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    if policy
+        .approved_permissions
+        .contains(&rill_bridge_api::PluginPermission::DisplayX11)
+    {
+        for key in ["DISPLAY", "XAUTHORITY"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+    if policy
+        .approved_permissions
+        .contains(&rill_bridge_api::PluginPermission::DisplayWayland)
+        && let Some(val) = std::env::var_os("WAYLAND_DISPLAY")
+    {
+        cmd.env("WAYLAND_DISPLAY", val);
+    }
+    if policy
+        .approved_permissions
+        .contains(&rill_bridge_api::PluginPermission::Audio)
+    {
+        if let Some(val) = std::env::var_os("PULSE_SERVER") {
+            cmd.env("PULSE_SERVER", val);
+        }
+        if let Some(val) = std::env::var_os("XDG_RUNTIME_DIR") {
+            cmd.env("XDG_RUNTIME_DIR", val);
+        }
+    } else if policy
+        .approved_permissions
+        .contains(&rill_bridge_api::PluginPermission::DisplayWayland)
+        && let Some(val) = std::env::var_os("XDG_RUNTIME_DIR")
+    {
+        cmd.env("XDG_RUNTIME_DIR", val);
+    }
+
     cmd.envs(&plan.env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

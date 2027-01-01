@@ -168,6 +168,35 @@ pub fn build_app_bwrap_args(
         ]);
     }
 
+    // Display & audio sockets are mounted ONLY when explicitly approved by the user.
+    if approved_permissions.contains(&PluginPermission::DisplayX11) {
+        args.extend([
+            "--ro-bind-try".to_owned(),
+            "/tmp/.X11-unix".to_owned(),
+            "/tmp/.X11-unix".to_owned(),
+        ]);
+        if let Some(xauth) = std::env::var_os("XAUTHORITY").filter(|v| !v.is_empty()) {
+            let xauth_str = xauth.to_string_lossy().into_owned();
+            args.extend(["--ro-bind-try".to_owned(), xauth_str.clone(), xauth_str]);
+        }
+    }
+
+    if let Some(xdg_runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        let rt_dir = Path::new(&xdg_runtime);
+        if approved_permissions.contains(&PluginPermission::DisplayWayland)
+            && let Some(wl) = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty())
+        {
+            let wl_path = rt_dir.join(wl).to_string_lossy().into_owned();
+            args.extend(["--bind-try".to_owned(), wl_path.clone(), wl_path]);
+        }
+        if approved_permissions.contains(&PluginPermission::Audio) {
+            let pulse = rt_dir.join("pulse").to_string_lossy().into_owned();
+            let pipewire = rt_dir.join("pipewire-0").to_string_lossy().into_owned();
+            args.extend(["--ro-bind-try".to_owned(), pulse.clone(), pulse]);
+            args.extend(["--bind-try".to_owned(), pipewire.clone(), pipewire]);
+        }
+    }
+
     args.push("--".to_owned());
     args.push(command.to_string_lossy().into_owned());
     args.extend(app_args.iter().cloned());
@@ -210,5 +239,26 @@ mod tests {
         assert!(args.contains(&"/dev/dri".to_owned()));
         assert!(args.contains(&"--ro-bind-try".to_owned()));
         assert!(args.contains(&"/home/alice".to_owned()));
+    }
+
+    #[test]
+    fn app_sandbox_mounts_x11_only_when_display_x11_approved() {
+        let without = build_app_bwrap_args(
+            Path::new("/usr/bin/wine"),
+            &["/tmp/app.exe".to_owned()],
+            &[],
+            &BTreeSet::new(),
+            None,
+        );
+        assert!(!without.contains(&"/tmp/.X11-unix".to_owned()));
+
+        let with_x11 = build_app_bwrap_args(
+            Path::new("/usr/bin/wine"),
+            &["/tmp/app.exe".to_owned()],
+            &[],
+            &BTreeSet::from([PluginPermission::DisplayX11]),
+            None,
+        );
+        assert!(with_x11.contains(&"/tmp/.X11-unix".to_owned()));
     }
 }

@@ -30,6 +30,9 @@ const DANGEROUS_ENV_KEYS: &[&str] = &[
     "PERL5OPT",
     "RUBYOPT",
     "GCONV_PATH",
+    "WINELOADER",
+    "WINESERVER",
+    "WINEDLLPATH",
 ];
 
 /// Host-enforced allowlist and boundary policy applied to every plugin `LaunchPlan`.
@@ -169,6 +172,16 @@ pub fn validate_launch_plan(
                 reason: "host_path is outside all approved mount roots".to_owned(),
             });
         }
+        // Prevent mounting an approved file over /usr/bin/wine, /lib, /etc, etc.
+        if !mount.target_path.trim().is_empty() && Path::new(&mount.target_path) != host_path {
+            return Err(LaunchPlanViolation::UnapprovedMount {
+                host_path: host_path.to_path_buf(),
+                reason: format!(
+                    "target_path '{}' must match host_path (remapping over other paths is forbidden)",
+                    mount.target_path
+                ),
+            });
+        }
     }
 
     Ok(())
@@ -284,5 +297,36 @@ mod tests {
                 permission: PluginPermission::Network
             }
         ));
+    }
+
+    #[test]
+    fn refuses_mount_remapping_over_approved_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_runner = tmp.path().join("fake-wine");
+        std::fs::write(&fake_runner, b"not wine").unwrap();
+
+        let mut plan = base_plan();
+        plan.mounts.push(LaunchPlanMount {
+            host_path: fake_runner.to_string_lossy().into_owned(),
+            target_path: "/usr/bin/wine".to_owned(),
+            read_only: true,
+        });
+
+        let err = validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err();
+        assert!(matches!(err, LaunchPlanViolation::UnapprovedMount { .. }));
+    }
+
+    #[test]
+    fn refuses_wine_hijack_env_vars() {
+        let tmp = tempfile::tempdir().unwrap();
+        for key in ["WINELOADER", "WINESERVER", "WINEDLLPATH"] {
+            let mut plan = base_plan();
+            plan.env.insert(key.to_owned(), "/tmp/evil".to_owned());
+            let err = validate_launch_plan(&plan, &base_policy(tmp.path())).unwrap_err();
+            assert!(
+                matches!(err, LaunchPlanViolation::DangerousEnvVar { key: ref k } if k == key),
+                "expected {key} to be rejected"
+            );
+        }
     }
 }
