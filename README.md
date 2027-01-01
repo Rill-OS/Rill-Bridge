@@ -6,9 +6,12 @@ This repository provides the core Rust libraries, persistent application registr
 
 ## Workspace Crates
 
-- **`rill-bridge-api`**: Shared strongly-typed models, extensible `RuntimeAdapter` trait, XDG directory layout, managed-root safety checks, and structured `BridgeError`.
+- **`rill-bridge-api`**: Shared strongly-typed models, extensible `RuntimeAdapter` trait, `plugin.toml` manifest schema, split capability traits, XDG directory layout, managed-root safety checks, and structured `BridgeError`.
+- **`rill-bridge-proto`**: Public gRPC/Protobuf contracts (`proto/rill/bridge/v1/` and `v2/`) over Unix domain sockets with protocol version negotiation (`[v1, v2]`).
+- **`rill-bridge-plugin-host`**: Lazy plugin supervisor (health checks, exponential backoff, circuit breaker), non-blocking async job manager (progress/log streaming, cancellation, deadlines), `systemd-run --user --scope` + `Reattach` session helpers, SHA-256 trust gate, and `bwrap` sandbox builder.
+- **`rill-bridge-conformance`**: Reusable plugin conformance test suite and minimal `v1` reference plugin (`rill-plugin-reference`).
 - **`rill-bridge-core`**: Runtime orchestration and application lifecycle management (`BridgeService`), structured for both the CLI and a future per-user daemon/IPC service.
-- **`rill-bridge-registry`**: Persistent SQLite registry (`rusqlite` bundled) with versioned transactional schema migrations.
+- **`rill-bridge-registry`**: Persistent SQLite registry (`rusqlite` bundled) with versioned transactional schema migrations (`applications`, `sessions`, `jobs`, `plugin_approvals`).
 - **`rill-bridge-wine`**: Windows runtime adapter using a configurable system Wine runner, real PE32/PE32+ header inspection, per-application Wine prefixes, and diagnostics.
 - **`rill-bridge-cli`**: Developer CLI binary (`rill-bridge`) with machine-readable `--json` output and structured logging to `stderr`.
 

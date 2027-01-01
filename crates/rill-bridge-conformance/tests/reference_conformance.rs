@@ -50,6 +50,10 @@ async fn reference_plugin_passes_full_conformance_suite() {
         .expect("server returned error");
 
     assert_eq!(report.plugin_id, "reference");
+    assert_eq!(
+        report.negotiated_protocol_version, 1,
+        "v1-only reference plugin should negotiate v1 with a v2-capable host"
+    );
     assert_eq!(report.checks.len(), 7);
     for check in &report.checks {
         assert!(

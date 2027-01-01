@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
+use rill_bridge_proto::negotiate_protocol_version;
 use rill_bridge_proto::v1::job_service_server::{JobService, JobServiceServer};
 use rill_bridge_proto::v1::runtime_core_server::{RuntimeCore, RuntimeCoreServer};
 use rill_bridge_proto::v1::{
@@ -33,12 +34,14 @@ use rill_bridge_proto::v1::{
     ReattachRequest, ReattachResponse, SessionInfo, SessionState, StopRequest, StopResponse,
     WatchJobRequest,
 };
-use rill_bridge_proto::{
-    PROTOCOL_VERSION_CURRENT, PROTOCOL_VERSION_MIN_SUPPORTED, negotiate_protocol_version,
-};
 
 pub const REFERENCE_PLUGIN_ID: &str = "reference";
 pub const REFERENCE_PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The reference plugin deliberately implements v1 only so conformance tests continuously
+/// prove that a v2-capable host (`[1, 2]`) stays backward-compatible with v1 plugins.
+pub const REFERENCE_PLUGIN_MIN_PROTOCOL: u32 = 1;
+pub const REFERENCE_PLUGIN_MAX_PROTOCOL: u32 = 1;
 
 /// Sentinel CLI argument telling the reference plugin to simulate a slow launch
 /// so conformance tests can exercise cancellation without global blocking.
@@ -122,13 +125,13 @@ impl RuntimeCore for ReferencePlugin {
         let negotiated = negotiate_protocol_version(
             range.min,
             range.max,
-            PROTOCOL_VERSION_MIN_SUPPORTED,
-            PROTOCOL_VERSION_CURRENT,
+            REFERENCE_PLUGIN_MIN_PROTOCOL,
+            REFERENCE_PLUGIN_MAX_PROTOCOL,
         )
         .ok_or_else(|| {
             Status::failed_precondition(format!(
                 "incompatible protocol range: host [{}, {}], plugin [{}, {}]",
-                range.min, range.max, PROTOCOL_VERSION_MIN_SUPPORTED, PROTOCOL_VERSION_CURRENT
+                range.min, range.max, REFERENCE_PLUGIN_MIN_PROTOCOL, REFERENCE_PLUGIN_MAX_PROTOCOL
             ))
         })?;
 

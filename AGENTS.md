@@ -9,8 +9,11 @@ This repository (`Rill-OS/Rill-Bridge`) implements the universal application run
 
 ## Workspace Layout
 
-- `crates/rill-bridge-api`: Shared strongly-typed models (`AppId`, `RuntimeId`, `ApplicationRecord`, `InspectionReport`, `DoctorReport`, etc.), XDG path helpers, managed-root safety checks, structured `BridgeError`, and the extensible `RuntimeAdapter` trait.
-- `crates/rill-bridge-registry`: Persistent SQLite registry (`SqliteRegistry`) with transactional schema migrations (`schema_migrations`).
+- `crates/rill-bridge-api`: Shared strongly-typed models (`AppId`, `RuntimeId`, `ApplicationRecord`, `InspectionReport`, `DoctorReport`, etc.), declarative plugin manifest schema (`PluginManifest`), split capability traits (`CoreCapability` + optional capabilities), XDG path helpers, managed-root safety checks, structured `BridgeError`, and the extensible `RuntimeAdapter` trait.
+- `crates/rill-bridge-proto`: Public gRPC/Protobuf contracts (`proto/rill/bridge/v1/bridge.proto`, `proto/rill/bridge/v2/bridge.proto`) compiled with `tonic-build`, supporting current (`v2`) and previous (`v1`) protocol versions.
+- `crates/rill-bridge-registry`: Persistent SQLite registry (`SqliteRegistry`) with transactional schema migrations (`schema_migrations`), including `applications`, `sessions`, `jobs`, and `plugin_approvals`.
+- `crates/rill-bridge-plugin-host`: Out-of-process plugin host featuring lazy `PluginSupervisor` (health checks, exponential backoff, circuit breaker), non-blocking `JobManager` (per-job cancellation/deadlines/streaming), `systemd-run --user --scope` + `Reattach` helpers, SHA-256 trust verification, and `bwrap` sandbox builder.
+- `crates/rill-bridge-conformance`: Reusable gRPC-over-UDS conformance test suite and minimal `v1` reference plugin (`rill-plugin-reference`) proving backward compatibility with the `v2`-capable host.
 - `crates/rill-bridge-wine`: Initial Windows runtime adapter (`WineRuntime`) with real PE32/PE32+ header inspection (`pe.rs`), safe Wine runner detection (`detect.rs`), configurable runner path (`WineConfig` / `RILL_BRIDGE_WINE_RUNNER`), per-application Wine prefix lifecycle, and diagnostics.
 - `crates/rill-bridge-core`: Orchestration layer (`BridgeService`) connecting the registry and runtime adapters. Contains no Wine-specific logic beyond registering the default `WineRuntime` adapter in `BridgeService::open`.
 - `crates/rill-bridge-cli`: Developer CLI binary (`rill-bridge`) with `--json` output and structured logging to stderr via `tracing`.
