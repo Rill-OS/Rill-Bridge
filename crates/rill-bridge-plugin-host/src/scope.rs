@@ -13,7 +13,7 @@ use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
 use rill_bridge_proto::v1::{LaunchPlan, LaunchPlanMount, ReattachRequest};
 
 use crate::launch_plan::{LaunchPolicy, resolve_effective_mounts, validate_launch_plan};
-use crate::sandbox::{build_app_bwrap_args, bwrap_available};
+use crate::sandbox::{OverlayMount, build_app_bwrap_args_with_overlays, bwrap_available};
 use crate::supervisor::{SandboxMode, connect_unix_socket};
 
 /// Maximum size of a single per-session stderr log before rotating to `.1`.
@@ -374,6 +374,37 @@ pub fn spawn_launch_plan_with_exit(
     sandbox_mode: SandboxMode,
     on_exit: Option<ExitCallback>,
 ) -> BridgeResult<SessionRecord> {
+    spawn_launch_plan_with_overlays(
+        plan,
+        policy,
+        host_mounts,
+        &[],
+        log_path,
+        session_id,
+        app_id,
+        runtime_id,
+        use_systemd_scope,
+        sandbox_mode,
+        on_exit,
+    )
+}
+
+/// Canonical launch path supporting host-validated kernel OverlayFS mounts
+/// (`--overlay-src` / `--overlay`) alongside standard bind mounts.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_launch_plan_with_overlays(
+    plan: &LaunchPlan,
+    policy: &LaunchPolicy,
+    host_mounts: &[LaunchPlanMount],
+    overlays: &[OverlayMount],
+    log_path: Option<&Path>,
+    session_id: &str,
+    app_id: &AppId,
+    runtime_id: &RuntimeId,
+    use_systemd_scope: bool,
+    sandbox_mode: SandboxMode,
+    on_exit: Option<ExitCallback>,
+) -> BridgeResult<SessionRecord> {
     // Validate session ID before constructing any log path or systemd unit name.
     validate_session_id(session_id)?;
 
@@ -403,10 +434,11 @@ pub fn spawn_launch_plan_with_exit(
                 });
             }
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            let args = build_app_bwrap_args(
+            let args = build_app_bwrap_args_with_overlays(
                 Path::new(&plan.command),
                 &plan.args,
                 &effective_mounts,
+                overlays,
                 policy.approved_permissions(),
                 home.as_deref(),
             );
@@ -414,10 +446,11 @@ pub fn spawn_launch_plan_with_exit(
         }
         SandboxMode::IfAvailable if bwrap_available() => {
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            let args = build_app_bwrap_args(
+            let args = build_app_bwrap_args_with_overlays(
                 Path::new(&plan.command),
                 &plan.args,
                 &effective_mounts,
+                overlays,
                 policy.approved_permissions(),
                 home.as_deref(),
             );
