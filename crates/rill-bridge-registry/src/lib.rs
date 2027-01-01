@@ -2,7 +2,7 @@
 
 pub mod migrations;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -13,8 +13,18 @@ use tracing::debug;
 
 use rill_bridge_api::{
     AppId, AppState, ApplicationRecord, Architecture, BridgeError, BridgeResult, DiagnosticCheck,
-    RuntimeId,
+    PluginPermission, RuntimeId, SessionRecord, SessionState,
 };
+
+/// Persisted trust approval record for an out-of-process runtime plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginApproval {
+    pub plugin_id: RuntimeId,
+    pub plugin_version: String,
+    pub approved_sha256: Option<String>,
+    pub approved_permissions: BTreeSet<PluginPermission>,
+    pub approved_at: DateTime<Utc>,
+}
 
 /// SQLite-backed persistent registry of Rill Bridge applications.
 pub struct SqliteRegistry {
@@ -302,6 +312,223 @@ ORDER BY id ASC
             format!("SQLite registry healthy (schema v{version}, {count} registered app(s))"),
         )
     }
+
+    // -----------------------------------------------------------------------
+    // Host-owned session registry (decoupled from plugin lifetime)
+    // -----------------------------------------------------------------------
+
+    /// Inserts or updates a session record tracked independently of plugin crashes.
+    pub fn upsert_session(&self, session: &SessionRecord) -> BridgeResult<()> {
+        let state_str = session_state_to_str(session.state);
+        self.conn
+            .execute(
+                r#"
+INSERT INTO sessions (
+    session_id, app_id, runtime_id, unit_name, pid, state, started_at, ended_at, exit_code
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+ON CONFLICT(session_id) DO UPDATE SET
+    unit_name = excluded.unit_name,
+    pid = excluded.pid,
+    state = excluded.state,
+    ended_at = excluded.ended_at,
+    exit_code = excluded.exit_code
+"#,
+                params![
+                    session.session_id,
+                    session.app_id.as_str(),
+                    session.runtime_id.as_str(),
+                    session.unit_name,
+                    session.pid.map(i64::from),
+                    state_str,
+                    session.started_at.to_rfc3339(),
+                    session.ended_at.map(|dt| dt.to_rfc3339()),
+                    session.exit_code,
+                ],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to upsert session '{}': {e}", session.session_id),
+            })?;
+        Ok(())
+    }
+
+    /// Retrieves a single session record by ID.
+    pub fn get_session(&self, session_id: &str) -> BridgeResult<Option<SessionRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                r#"
+SELECT session_id, app_id, runtime_id, unit_name, pid, state, started_at, ended_at, exit_code
+FROM sessions
+WHERE session_id = ?1
+"#,
+                [session_id],
+                row_to_session,
+            )
+            .optional()
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to query session '{session_id}': {e}"),
+            })?;
+
+        match row {
+            Some(Ok(s)) => Ok(Some(s)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists active sessions (`starting`, `running`, `detached`) for a runtime so a
+    /// restarted plugin can reattach to them.
+    pub fn list_active_sessions_for_runtime(
+        &self,
+        runtime_id: &RuntimeId,
+    ) -> BridgeResult<Vec<SessionRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+SELECT session_id, app_id, runtime_id, unit_name, pid, state, started_at, ended_at, exit_code
+FROM sessions
+WHERE runtime_id = ?1 AND state IN ('starting', 'running', 'detached')
+ORDER BY started_at ASC
+"#,
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to prepare active sessions query: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([runtime_id.as_str()], row_to_session)
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to list active sessions for '{runtime_id}': {e}"),
+            })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let parsed = row.map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to read session row: {e}"),
+            })?;
+            out.push(parsed?);
+        }
+        Ok(out)
+    }
+
+    /// Updates the state (and optional end timestamp / exit code) of a session.
+    pub fn update_session_state(
+        &self,
+        session_id: &str,
+        state: SessionState,
+        ended_at: Option<DateTime<Utc>>,
+        exit_code: Option<i32>,
+    ) -> BridgeResult<bool> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE sessions SET state = ?1, ended_at = ?2, exit_code = ?3 WHERE session_id = ?4",
+                params![
+                    session_state_to_str(state),
+                    ended_at.map(|dt| dt.to_rfc3339()),
+                    exit_code,
+                    session_id,
+                ],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to update session '{session_id}': {e}"),
+            })?;
+        Ok(updated > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Plugin trust / permission approvals
+    // -----------------------------------------------------------------------
+
+    /// Saves or updates explicit user permission/hash approval for a plugin.
+    pub fn set_plugin_approval(&self, approval: &PluginApproval) -> BridgeResult<()> {
+        let perms_json = serde_json::to_string(&approval.approved_permissions).map_err(|e| {
+            BridgeError::RegistryError {
+                message: format!("failed to serialize approved permissions: {e}"),
+            }
+        })?;
+        self.conn
+            .execute(
+                r#"
+INSERT INTO plugin_approvals (
+    plugin_id, plugin_version, approved_sha256, approved_permissions_json, approved_at
+) VALUES (?1, ?2, ?3, ?4, ?5)
+ON CONFLICT(plugin_id) DO UPDATE SET
+    plugin_version = excluded.plugin_version,
+    approved_sha256 = excluded.approved_sha256,
+    approved_permissions_json = excluded.approved_permissions_json,
+    approved_at = excluded.approved_at
+"#,
+                params![
+                    approval.plugin_id.as_str(),
+                    approval.plugin_version,
+                    approval.approved_sha256,
+                    perms_json,
+                    approval.approved_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!(
+                    "failed to store approval for plugin '{}': {e}",
+                    approval.plugin_id
+                ),
+            })?;
+        Ok(())
+    }
+
+    /// Loads stored approval metadata for a plugin, if it has ever been approved.
+    pub fn get_plugin_approval(
+        &self,
+        plugin_id: &RuntimeId,
+    ) -> BridgeResult<Option<PluginApproval>> {
+        let row = self
+            .conn
+            .query_row(
+                r#"
+SELECT plugin_id, plugin_version, approved_sha256, approved_permissions_json, approved_at
+FROM plugin_approvals
+WHERE plugin_id = ?1
+"#,
+                [plugin_id.as_str()],
+                |row| {
+                    let id_str: String = row.get(0)?;
+                    let plugin_version: String = row.get(1)?;
+                    let approved_sha256: Option<String> = row.get(2)?;
+                    let perms_json: String = row.get(3)?;
+                    let approved_at_str: String = row.get(4)?;
+                    Ok((
+                        id_str,
+                        plugin_version,
+                        approved_sha256,
+                        perms_json,
+                        approved_at_str,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to query approval for plugin '{plugin_id}': {e}"),
+            })?;
+
+        let Some((id_str, plugin_version, approved_sha256, perms_json, approved_at_str)) = row
+        else {
+            return Ok(None);
+        };
+
+        let approved_permissions: BTreeSet<PluginPermission> = serde_json::from_str(&perms_json)
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("invalid approved_permissions_json for '{plugin_id}': {e}"),
+            })?;
+
+        Ok(Some(PluginApproval {
+            plugin_id: RuntimeId::parse(id_str)?,
+            plugin_version,
+            approved_sha256,
+            approved_permissions,
+            approved_at: parse_dt(&approved_at_str, "approved_at")?,
+        }))
+    }
 }
 
 fn path_to_string(path: &Path) -> BridgeResult<String> {
@@ -370,6 +597,62 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<BridgeResult<ApplicationReco
             updated_at,
             last_launched_at,
             metadata,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn session_state_to_str(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Starting => "starting",
+        SessionState::Running => "running",
+        SessionState::Stopping => "stopping",
+        SessionState::Stopped => "stopped",
+        SessionState::Failed => "failed",
+        SessionState::Detached => "detached",
+    }
+}
+
+fn parse_session_state(raw: &str) -> BridgeResult<SessionState> {
+    match raw {
+        "starting" => Ok(SessionState::Starting),
+        "running" => Ok(SessionState::Running),
+        "stopping" => Ok(SessionState::Stopping),
+        "stopped" => Ok(SessionState::Stopped),
+        "failed" => Ok(SessionState::Failed),
+        "detached" => Ok(SessionState::Detached),
+        other => Err(BridgeError::RegistryError {
+            message: format!("unknown session state '{other}'"),
+        }),
+    }
+}
+
+fn row_to_session(row: &Row<'_>) -> rusqlite::Result<BridgeResult<SessionRecord>> {
+    let session_id: String = row.get(0)?;
+    let app_id_str: String = row.get(1)?;
+    let runtime_id_str: String = row.get(2)?;
+    let unit_name: String = row.get(3)?;
+    let pid: Option<i64> = row.get(4)?;
+    let state_str: String = row.get(5)?;
+    let started_at_str: String = row.get(6)?;
+    let ended_at_str: Option<String> = row.get(7)?;
+    let exit_code: Option<i32> = row.get(8)?;
+
+    let parsed = (|| -> BridgeResult<SessionRecord> {
+        Ok(SessionRecord {
+            session_id,
+            app_id: AppId::parse(app_id_str)?,
+            runtime_id: RuntimeId::parse(runtime_id_str)?,
+            unit_name,
+            pid: pid.and_then(|p| u32::try_from(p).ok()),
+            state: parse_session_state(&state_str)?,
+            started_at: parse_dt(&started_at_str, "started_at")?,
+            ended_at: ended_at_str
+                .as_deref()
+                .map(|s| parse_dt(s, "ended_at"))
+                .transpose()?,
+            exit_code,
         })
     })();
 
@@ -464,5 +747,55 @@ mod tests {
         assert_eq!(reg.list().unwrap().len(), 1);
         let check = reg.health_check();
         assert_eq!(check.status, rill_bridge_api::CheckStatus::Pass);
+        assert!(check.message.contains("schema v2"));
+    }
+
+    #[test]
+    fn sessions_and_plugin_approvals_roundtrip() {
+        let reg = SqliteRegistry::open_in_memory().unwrap();
+        let now = Utc::now();
+        let rt = RuntimeId::parse("reference").unwrap();
+
+        let s1 = SessionRecord {
+            session_id: "sess-1".to_owned(),
+            app_id: AppId::parse("my-app").unwrap(),
+            runtime_id: rt.clone(),
+            unit_name: "rill-app-sess-1.scope".to_owned(),
+            pid: Some(4242),
+            state: SessionState::Running,
+            started_at: now,
+            ended_at: None,
+            exit_code: None,
+        };
+        reg.upsert_session(&s1).unwrap();
+        assert_eq!(reg.list_active_sessions_for_runtime(&rt).unwrap().len(), 1);
+
+        reg.update_session_state("sess-1", SessionState::Stopped, Some(now), Some(0))
+            .unwrap();
+        assert!(
+            reg.list_active_sessions_for_runtime(&rt)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reg.get_session("sess-1").unwrap().unwrap().exit_code,
+            Some(0)
+        );
+
+        let approval = PluginApproval {
+            plugin_id: rt.clone(),
+            plugin_version: "0.1.0".to_owned(),
+            approved_sha256: Some("a".repeat(64)),
+            approved_permissions: BTreeSet::from([PluginPermission::SystemdScope]),
+            approved_at: now,
+        };
+        reg.set_plugin_approval(&approval).unwrap();
+        let loaded = reg.get_plugin_approval(&rt).unwrap().unwrap();
+        assert_eq!(loaded.plugin_version, "0.1.0");
+        assert!(
+            loaded
+                .approved_permissions
+                .contains(&PluginPermission::SystemdScope)
+        );
     }
 }

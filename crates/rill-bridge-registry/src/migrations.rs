@@ -9,10 +9,11 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_applications_schema",
-    sql: r#"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_applications_schema",
+        sql: r#"
 CREATE TABLE IF NOT EXISTS applications (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
@@ -34,7 +35,49 @@ CREATE TABLE IF NOT EXISTS applications (
 CREATE INDEX IF NOT EXISTS idx_applications_runtime_id ON applications (runtime_id);
 CREATE INDEX IF NOT EXISTS idx_applications_state ON applications (state);
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "plugin_host_sessions_jobs_approvals",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    app_id TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    unit_name TEXT NOT NULL,
+    pid INTEGER,
+    state TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    exit_code INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_runtime_id ON sessions (runtime_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions (state);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY NOT NULL,
+    operation TEXT NOT NULL,
+    state TEXT NOT NULL,
+    progress_percent INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deadline TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs (state);
+
+CREATE TABLE IF NOT EXISTS plugin_approvals (
+    plugin_id TEXT PRIMARY KEY NOT NULL,
+    plugin_version TEXT NOT NULL,
+    approved_sha256 TEXT,
+    approved_permissions_json TEXT NOT NULL DEFAULT '[]',
+    approved_at TEXT NOT NULL
+);
+"#,
+    },
+];
 
 /// Applies all pending schema migrations in version order inside transactions.
 pub fn run_migrations(conn: &mut Connection) -> BridgeResult<()> {
