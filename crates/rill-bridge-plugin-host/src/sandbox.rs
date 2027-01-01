@@ -4,10 +4,50 @@
 //! namespace and bind-mount arguments with no shell interpolation.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 
 use rill_bridge_api::PluginPermission;
 use rill_bridge_proto::v1::LaunchPlanMount;
+
+/// Mounts the minimal read-only OS runtime tree into a `bwrap` sandbox, handling both
+/// merged-`/usr` symlinks (`/bin -> usr/bin`, `/sbin -> usr/sbin`, `/lib* -> usr/lib*`)
+/// and split-`/usr` layouts so `#!/bin/sh` launchers (like Debian/Ubuntu Wine) work.
+fn push_base_os_mounts(args: &mut Vec<String>) {
+    args.extend(["--ro-bind".to_owned(), "/usr".to_owned(), "/usr".to_owned()]);
+
+    for name in ["bin", "sbin", "lib", "lib64"] {
+        let root_path = format!("/{name}");
+        let host = Path::new(&root_path);
+        match fs::symlink_metadata(host) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(target) = fs::read_link(host) {
+                    args.extend([
+                        "--symlink".to_owned(),
+                        target.to_string_lossy().into_owned(),
+                        root_path,
+                    ]);
+                }
+            }
+            Ok(_) => {
+                args.extend(["--ro-bind-try".to_owned(), root_path.clone(), root_path]);
+            }
+            Err(_) => {}
+        }
+    }
+
+    args.extend([
+        "--ro-bind-try".to_owned(),
+        "/etc".to_owned(),
+        "/etc".to_owned(),
+        "--proc".to_owned(),
+        "/proc".to_owned(),
+        "--dev".to_owned(),
+        "/dev".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp".to_owned(),
+    ]);
+}
 
 /// Returns `true` when `bwrap` (bubblewrap) is installed on `PATH`.
 pub fn bwrap_available() -> bool {
@@ -38,26 +78,8 @@ pub fn build_bwrap_args(
         args.push("--unshare-net".to_owned());
     }
 
-    // Minimal read-only OS runtime environment.
-    for (flag, src, dst) in [
-        ("--ro-bind", "/usr", "/usr"),
-        ("--ro-bind-try", "/lib", "/lib"),
-        ("--ro-bind-try", "/lib64", "/lib64"),
-        ("--ro-bind-try", "/etc", "/etc"),
-    ] {
-        args.push(flag.to_owned());
-        args.push(src.to_owned());
-        args.push(dst.to_owned());
-    }
-
-    args.extend([
-        "--proc".to_owned(),
-        "/proc".to_owned(),
-        "--dev".to_owned(),
-        "/dev".to_owned(),
-        "--tmpfs".to_owned(),
-        "/tmp".to_owned(),
-    ]);
+    // Minimal read-only OS runtime environment (includes /bin and /sbin for #!/bin/sh wrappers).
+    push_base_os_mounts(&mut args);
 
     // Plugin directory is mounted read-only.
     let plugin_str = plugin_dir.to_string_lossy().into_owned();
@@ -124,25 +146,7 @@ pub fn build_app_bwrap_args(
         args.push("--unshare-net".to_owned());
     }
 
-    for (flag, src, dst) in [
-        ("--ro-bind", "/usr", "/usr"),
-        ("--ro-bind-try", "/lib", "/lib"),
-        ("--ro-bind-try", "/lib64", "/lib64"),
-        ("--ro-bind-try", "/etc", "/etc"),
-    ] {
-        args.push(flag.to_owned());
-        args.push(src.to_owned());
-        args.push(dst.to_owned());
-    }
-
-    args.extend([
-        "--proc".to_owned(),
-        "/proc".to_owned(),
-        "--dev".to_owned(),
-        "/dev".to_owned(),
-        "--tmpfs".to_owned(),
-        "/tmp".to_owned(),
-    ]);
+    push_base_os_mounts(&mut args);
 
     for mount in mounts {
         let flag = if mount.read_only {
