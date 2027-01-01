@@ -18,7 +18,7 @@ use rill_bridge_plugin_host::SandboxMode;
 use rill_bridge_proto::host_v1::bridge_host_client::BridgeHostClient;
 use rill_bridge_proto::host_v1::{ApprovePluginRequest, Empty, LaunchAppRequest};
 use rill_bridge_registry::{AppPolicy, SqliteRegistry};
-use rill_bridged::{DaemonConfig, serve_daemon};
+use rill_bridged::{DaemonConfig, admin_socket_for, serve_daemon};
 
 async fn connect_daemon(socket: &Path) -> Channel {
     let path: PathBuf = socket.to_path_buf();
@@ -138,7 +138,15 @@ max = 1
         .unwrap();
     }
 
-    client
+    let admin_socket = admin_socket_for(&socket);
+    for _ in 0..80 {
+        if admin_socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut admin = BridgeHostClient::new(connect_daemon(&admin_socket).await);
+    admin
         .approve_plugin(ApprovePluginRequest {
             plugin_id: "reference".to_owned(),
             approved_runners: vec![runner.to_string_lossy().into_owned()],

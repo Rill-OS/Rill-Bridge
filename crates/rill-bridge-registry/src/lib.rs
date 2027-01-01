@@ -13,6 +13,7 @@ use tracing::debug;
 
 use rill_bridge_api::{
     AppId, AppState, ApplicationRecord, Architecture, BridgeError, BridgeResult, DiagnosticCheck,
+    PermissionGrantKind, PermissionGrantRecord, PermissionRequestRecord, PermissionRequestStatus,
     PluginPermission, RuntimeId, SessionRecord, SessionState,
 };
 
@@ -682,6 +683,313 @@ ON CONFLICT(app_id) DO UPDATE SET
             updated_at: parse_dt(&updated_at_str, "updated_at")?,
         }))
     }
+
+    // -----------------------------------------------------------------------
+    // Permission broker requests & grants (migration v6)
+    // -----------------------------------------------------------------------
+
+    /// Inserts a new pending permission request. Never grants permission.
+    pub fn insert_permission_request(&self, req: &PermissionRequestRecord) -> BridgeResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO permission_requests \
+                 (request_id, app_id, permission, resource_scope, reason, status, created_at, resolved_at, resolved_by, expires_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    req.request_id,
+                    req.app_id.as_str(),
+                    req.permission.as_str(),
+                    req.resource_scope,
+                    req.reason,
+                    req.status.as_str(),
+                    req.created_at.to_rfc3339(),
+                    req.resolved_at.map(|dt| dt.to_rfc3339()),
+                    req.resolved_by,
+                    req.expires_at.map(|dt| dt.to_rfc3339()),
+                ],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to insert permission request '{}': {e}", req.request_id),
+            })?;
+        Ok(())
+    }
+
+    /// Loads a permission request by ID.
+    pub fn get_permission_request(
+        &self,
+        request_id: &str,
+    ) -> BridgeResult<Option<PermissionRequestRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT request_id, app_id, permission, resource_scope, reason, status, created_at, resolved_at, resolved_by, expires_at \
+                 FROM permission_requests WHERE request_id = ?1",
+                [request_id],
+                row_to_permission_request,
+            )
+            .optional()
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to query permission request '{request_id}': {e}"),
+            })?;
+        row.transpose()
+    }
+
+    /// Lists permission requests, optionally filtered by `app_id` and `pending_only`.
+    pub fn list_permission_requests(
+        &self,
+        app_id: Option<&AppId>,
+        pending_only: bool,
+    ) -> BridgeResult<Vec<PermissionRequestRecord>> {
+        let mut sql = String::from(
+            "SELECT request_id, app_id, permission, resource_scope, reason, status, created_at, resolved_at, resolved_by, expires_at \
+             FROM permission_requests WHERE 1=1",
+        );
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(id) = app_id {
+            sql.push_str(" AND app_id = ?");
+            params_vec.push(Box::new(id.as_str().to_owned()));
+        }
+        if pending_only {
+            sql.push_str(" AND status = 'pending'");
+        }
+        sql.push_str(" ORDER BY created_at DESC");
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to prepare permission_requests query: {e}"),
+            })?;
+        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt
+            .query_map(refs.as_slice(), row_to_permission_request)
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to query permission_requests: {e}"),
+            })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to read permission request row: {e}"),
+            })??);
+        }
+        Ok(out)
+    }
+
+    /// Atomically updates a permission request status and records the corresponding grant/denial.
+    pub fn resolve_permission_request(
+        &mut self,
+        request_id: &str,
+        status: PermissionRequestStatus,
+        resolved_by: &str,
+        expires_at: Option<DateTime<Utc>>,
+        grant: &PermissionGrantRecord,
+    ) -> BridgeResult<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to start resolve_permission_request tx: {e}"),
+            })?;
+        let now = Utc::now().to_rfc3339();
+        let updated = tx
+            .execute(
+                "UPDATE permission_requests \
+                 SET status = ?1, resolved_at = ?2, resolved_by = ?3, expires_at = ?4 \
+                 WHERE request_id = ?5 AND status = 'pending'",
+                params![
+                    status.as_str(),
+                    now,
+                    resolved_by,
+                    expires_at.map(|dt| dt.to_rfc3339()),
+                    request_id,
+                ],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to update permission request '{request_id}': {e}"),
+            })?;
+        if updated == 0 {
+            return Err(BridgeError::RegistryError {
+                message: format!("permission request '{request_id}' not found or already resolved"),
+            });
+        }
+        tx.execute(
+            "INSERT INTO permission_grants \
+             (grant_id, app_id, permission, grant_kind, resource_scope, created_at, expires_at, revoked_at, granted_by) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                grant.grant_id,
+                grant.app_id.as_str(),
+                grant.permission.as_str(),
+                grant.grant_kind.as_str(),
+                grant.resource_scope,
+                grant.created_at.to_rfc3339(),
+                grant.expires_at.map(|dt| dt.to_rfc3339()),
+                grant.revoked_at.map(|dt| dt.to_rfc3339()),
+                grant.granted_by,
+            ],
+        )
+        .map_err(|e| BridgeError::RegistryError {
+            message: format!("failed to insert permission grant '{}': {e}", grant.grant_id),
+        })?;
+        tx.commit().map_err(|e| BridgeError::RegistryError {
+            message: format!("failed to commit resolve_permission_request tx: {e}"),
+        })?;
+        Ok(())
+    }
+
+    /// Inserts a permission grant or explicit denial record directly (broker/admin only).
+    pub fn insert_permission_grant(&self, grant: &PermissionGrantRecord) -> BridgeResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO permission_grants \
+                 (grant_id, app_id, permission, grant_kind, resource_scope, created_at, expires_at, revoked_at, granted_by) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    grant.grant_id,
+                    grant.app_id.as_str(),
+                    grant.permission.as_str(),
+                    grant.grant_kind.as_str(),
+                    grant.resource_scope,
+                    grant.created_at.to_rfc3339(),
+                    grant.expires_at.map(|dt| dt.to_rfc3339()),
+                    grant.revoked_at.map(|dt| dt.to_rfc3339()),
+                    grant.granted_by,
+                ],
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to insert permission grant '{}': {e}", grant.grant_id),
+            })?;
+        Ok(())
+    }
+
+    /// Lists all permission grant records (including revoked/expired) for an application.
+    pub fn list_permission_grants(
+        &self,
+        app_id: &AppId,
+    ) -> BridgeResult<Vec<PermissionGrantRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT grant_id, app_id, permission, grant_kind, resource_scope, created_at, expires_at, revoked_at, granted_by \
+                 FROM permission_grants WHERE app_id = ?1 ORDER BY created_at DESC",
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to prepare permission_grants query: {e}"),
+            })?;
+        let rows = stmt
+            .query_map([app_id.as_str()], row_to_permission_grant)
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to query permission_grants for '{app_id}': {e}"),
+            })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to read permission grant row: {e}"),
+            })??);
+        }
+        Ok(out)
+    }
+
+    /// Revokes all active matching permission grants for `(app_id, permission, resource_scope)`.
+    /// When `resource_scope` is `None`, revokes all active grants for that permission regardless of scope.
+    pub fn revoke_permission_grants(
+        &self,
+        app_id: &AppId,
+        permission: PluginPermission,
+        resource_scope: Option<&str>,
+    ) -> BridgeResult<usize> {
+        let now = Utc::now().to_rfc3339();
+        let count = match resource_scope {
+            Some(scope) => self.conn.execute(
+                "UPDATE permission_grants SET revoked_at = ?1 \
+                 WHERE app_id = ?2 AND permission = ?3 AND resource_scope = ?4 AND revoked_at IS NULL",
+                params![now, app_id.as_str(), permission.as_str(), scope],
+            ),
+            None => self.conn.execute(
+                "UPDATE permission_grants SET revoked_at = ?1 \
+                 WHERE app_id = ?2 AND permission = ?3 AND revoked_at IS NULL",
+                params![now, app_id.as_str(), permission.as_str()],
+            ),
+        }
+        .map_err(|e| BridgeError::RegistryError {
+            message: format!("failed to revoke permission '{permission}' for '{app_id}': {e}"),
+        })?;
+        Ok(count)
+    }
+}
+
+fn row_to_permission_request(
+    row: &Row<'_>,
+) -> rusqlite::Result<BridgeResult<PermissionRequestRecord>> {
+    let request_id: String = row.get(0)?;
+    let app_id: String = row.get(1)?;
+    let perm: String = row.get(2)?;
+    let resource_scope: Option<String> = row.get(3)?;
+    let reason: String = row.get(4)?;
+    let status: String = row.get(5)?;
+    let created_at: String = row.get(6)?;
+    let resolved_at: Option<String> = row.get(7)?;
+    let resolved_by: Option<String> = row.get(8)?;
+    let expires_at: Option<String> = row.get(9)?;
+    Ok((|| {
+        Ok(PermissionRequestRecord {
+            request_id,
+            app_id: AppId::parse(app_id)?,
+            permission: perm
+                .parse::<PluginPermission>()
+                .map_err(|m| BridgeError::RegistryError { message: m })?,
+            resource_scope,
+            reason,
+            status: status
+                .parse::<PermissionRequestStatus>()
+                .map_err(|m| BridgeError::RegistryError { message: m })?,
+            created_at: parse_dt(&created_at, "created_at")?,
+            resolved_at: resolved_at
+                .as_deref()
+                .map(|s| parse_dt(s, "resolved_at"))
+                .transpose()?,
+            resolved_by,
+            expires_at: expires_at
+                .as_deref()
+                .map(|s| parse_dt(s, "expires_at"))
+                .transpose()?,
+        })
+    })())
+}
+
+fn row_to_permission_grant(row: &Row<'_>) -> rusqlite::Result<BridgeResult<PermissionGrantRecord>> {
+    let grant_id: String = row.get(0)?;
+    let app_id: String = row.get(1)?;
+    let perm: String = row.get(2)?;
+    let grant_kind: String = row.get(3)?;
+    let resource_scope: Option<String> = row.get(4)?;
+    let created_at: String = row.get(5)?;
+    let expires_at: Option<String> = row.get(6)?;
+    let revoked_at: Option<String> = row.get(7)?;
+    let granted_by: String = row.get(8)?;
+    Ok((|| {
+        Ok(PermissionGrantRecord {
+            grant_id,
+            app_id: AppId::parse(app_id)?,
+            permission: perm
+                .parse::<PluginPermission>()
+                .map_err(|m| BridgeError::RegistryError { message: m })?,
+            grant_kind: grant_kind
+                .parse::<PermissionGrantKind>()
+                .map_err(|m| BridgeError::RegistryError { message: m })?,
+            resource_scope,
+            created_at: parse_dt(&created_at, "created_at")?,
+            expires_at: expires_at
+                .as_deref()
+                .map(|s| parse_dt(s, "expires_at"))
+                .transpose()?,
+            revoked_at: revoked_at
+                .as_deref()
+                .map(|s| parse_dt(s, "revoked_at"))
+                .transpose()?,
+            granted_by,
+        })
+    })())
 }
 
 fn path_to_string(path: &Path) -> BridgeResult<String> {
@@ -906,7 +1214,7 @@ mod tests {
         assert_eq!(reg.list().unwrap().len(), 1);
         let check = reg.health_check();
         assert_eq!(check.status, rill_bridge_api::CheckStatus::Pass);
-        assert!(check.message.contains("schema v5"));
+        assert!(check.message.contains("schema v6"));
     }
 
     #[test]

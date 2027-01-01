@@ -280,7 +280,7 @@ enum PermissionCommands {
         permissions: Vec<String>,
     },
 
-    /// Explicitly approve or revoke trusted unsandboxed execution for an application
+    /// Explicitly approve or revoke trusted unsandboxed execution for an application (admin.sock)
     Unsandboxed {
         /// Registered application identifier
         id: String,
@@ -292,6 +292,71 @@ enum PermissionCommands {
         /// Revoke trusted unsandboxed execution (restore mandatory sandboxing)
         #[arg(long, conflicts_with = "allow")]
         revoke: bool,
+    },
+
+    /// Submit an unprivileged permission request (never grants; awaits broker resolution)
+    Request {
+        /// Registered application identifier
+        id: String,
+
+        /// Requested permission name
+        permission: String,
+
+        /// Optional resource scope (e.g. path or host; no '..' traversal)
+        #[arg(long)]
+        resource: Option<String>,
+
+        /// Optional reason shown to the permission broker / Rill-Shell dialog
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+
+    /// List permission requests (optionally filtered by app or pending status)
+    Requests {
+        /// Optional application identifier filter
+        #[arg(long)]
+        app: Option<String>,
+
+        /// Show only pending requests
+        #[arg(long)]
+        pending_only: bool,
+    },
+
+    /// List permission grants and explicit denials (including expired/revoked) for an app
+    Grants {
+        /// Registered application identifier
+        id: String,
+    },
+
+    /// Resolve a pending permission request as a trusted broker/admin (admin.sock)
+    Resolve {
+        /// Request identifier returned by `permissions request` / `permissions requests`
+        request_id: String,
+
+        /// Resolution decision: deny, temporary, or persistent
+        #[arg(long)]
+        decision: String,
+
+        /// TTL in seconds when `--decision temporary` is selected
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+
+        /// Audit label identifying the approving broker (e.g. cli-admin, rill-shell)
+        #[arg(long, default_value = "cli-admin")]
+        by: String,
+    },
+
+    /// Revoke active permission grants for an app (admin.sock); reports restart requirement
+    RevokeGrant {
+        /// Registered application identifier
+        id: String,
+
+        /// Permission name to revoke
+        permission: String,
+
+        /// Optional specific resource scope to revoke (omit to revoke all scopes)
+        #[arg(long)]
+        resource: Option<String>,
     },
 }
 
@@ -971,33 +1036,61 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
         }
 
         Commands::Permissions { action } => {
-            let sock = resolve_daemon_socket(cli.socket.as_deref());
+            let is_privileged = matches!(
+                action,
+                PermissionCommands::Grant { .. }
+                    | PermissionCommands::Revoke { .. }
+                    | PermissionCommands::Unsandboxed { .. }
+                    | PermissionCommands::Resolve { .. }
+                    | PermissionCommands::RevokeGrant { .. }
+            );
+            let sock = if is_privileged {
+                resolve_admin_socket(cli.socket.as_deref())
+            } else {
+                resolve_daemon_socket(cli.socket.as_deref())
+            };
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| BridgeError::Internal {
                     message: format!("failed to start Tokio runtime: {e}"),
                 })?;
-            let resp = rt.block_on(async {
+            let (json_out, human_out) = rt.block_on(async {
                 let ch = connect_daemon_socket(&sock).await?;
                 let mut client =
                     rill_bridge_proto::host_v1::bridge_host_client::BridgeHostClient::new(ch);
-                let out = match action {
-                    PermissionCommands::Get { id } => client
-                        .get_app_policy(rill_bridge_proto::host_v1::AppPolicyRequest {
-                            id: id.clone(),
-                        })
-                        .await
-                        .map_err(|s| BridgeError::Internal {
-                            message: format!("GetAppPolicy RPC failed: {s}"),
-                        })?
-                        .into_inner(),
+                match action {
+                    PermissionCommands::Get { id } => {
+                        let resp = client
+                            .get_app_policy(rill_bridge_proto::host_v1::AppPolicyRequest {
+                                id: id.clone(),
+                            })
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("GetAppPolicy RPC failed: {s}"),
+                            })?
+                            .into_inner();
+                        let mut lines = vec![format!("Application: {}", resp.app_id)];
+                        if resp.permissions.is_empty() {
+                            lines.push("Permissions: (none — deny by default)".to_owned());
+                        } else {
+                            lines.push(format!("Permissions: {}", resp.permissions.join(", ")));
+                        }
+                        lines.push(format!(
+                            "Allow unsandboxed: {}",
+                            if resp.allow_unsandboxed { "yes" } else { "no" }
+                        ));
+                        if !resp.updated_at.is_empty() {
+                            lines.push(format!("Updated: {}", resp.updated_at));
+                        }
+                        Ok::<_, BridgeError>((resp.json, lines.join("\n")))
+                    }
                     PermissionCommands::Grant { id, permissions } => {
                         for p in permissions {
                             p.parse::<rill_bridge_api::PluginPermission>()
                                 .map_err(|msg| BridgeError::Internal { message: msg })?;
                         }
-                        client
+                        let resp = client
                             .update_app_policy(rill_bridge_proto::host_v1::UpdateAppPolicyRequest {
                                 id: id.clone(),
                                 grant_permissions: permissions.clone(),
@@ -1008,14 +1101,25 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                             .map_err(|s| BridgeError::Internal {
                                 message: format!("UpdateAppPolicy RPC failed: {s}"),
                             })?
-                            .into_inner()
+                            .into_inner();
+                        let human = format!(
+                            "Application: {}\nPermissions: {}\nAllow unsandboxed: {}",
+                            resp.app_id,
+                            if resp.permissions.is_empty() {
+                                "(none — deny by default)".to_owned()
+                            } else {
+                                resp.permissions.join(", ")
+                            },
+                            if resp.allow_unsandboxed { "yes" } else { "no" }
+                        );
+                        Ok((resp.json, human))
                     }
                     PermissionCommands::Revoke { id, permissions } => {
                         for p in permissions {
                             p.parse::<rill_bridge_api::PluginPermission>()
                                 .map_err(|msg| BridgeError::Internal { message: msg })?;
                         }
-                        client
+                        let resp = client
                             .update_app_policy(rill_bridge_proto::host_v1::UpdateAppPolicyRequest {
                                 id: id.clone(),
                                 grant_permissions: Vec::new(),
@@ -1026,7 +1130,18 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                             .map_err(|s| BridgeError::Internal {
                                 message: format!("UpdateAppPolicy RPC failed: {s}"),
                             })?
-                            .into_inner()
+                            .into_inner();
+                        let human = format!(
+                            "Application: {}\nPermissions: {}\nAllow unsandboxed: {}",
+                            resp.app_id,
+                            if resp.permissions.is_empty() {
+                                "(none — deny by default)".to_owned()
+                            } else {
+                                resp.permissions.join(", ")
+                            },
+                            if resp.allow_unsandboxed { "yes" } else { "no" }
+                        );
+                        Ok((resp.json, human))
                     }
                     PermissionCommands::Unsandboxed { id, allow, revoke } => {
                         if !*allow && !*revoke {
@@ -1034,7 +1149,7 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                                 message: "specify either --allow or --revoke".to_owned(),
                             });
                         }
-                        client
+                        let resp = client
                             .update_app_policy(rill_bridge_proto::host_v1::UpdateAppPolicyRequest {
                                 id: id.clone(),
                                 grant_permissions: Vec::new(),
@@ -1045,27 +1160,196 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                             .map_err(|s| BridgeError::Internal {
                                 message: format!("UpdateAppPolicy RPC failed: {s}"),
                             })?
-                            .into_inner()
+                            .into_inner();
+                        let human = format!(
+                            "Application: {}\nAllow unsandboxed: {}",
+                            resp.app_id,
+                            if resp.allow_unsandboxed { "yes" } else { "no" }
+                        );
+                        Ok((resp.json, human))
                     }
-                };
-                Ok::<_, BridgeError>(out)
+                    PermissionCommands::Request {
+                        id,
+                        permission,
+                        resource,
+                        reason,
+                    } => {
+                        let resp = client
+                            .request_permission(
+                                rill_bridge_proto::host_v1::PermissionRequestInput {
+                                    app_id: id.clone(),
+                                    permission: permission.clone(),
+                                    resource_scope: resource.clone().unwrap_or_default(),
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("RequestPermission RPC failed: {s}"),
+                            })?
+                            .into_inner();
+                        let human = format!(
+                            "Submitted request {} (app={}, permission={}, status={})",
+                            resp.request_id, resp.app_id, resp.permission, resp.status
+                        );
+                        Ok((resp.json, human))
+                    }
+                    PermissionCommands::Requests { app, pending_only } => {
+                        let resp = client
+                            .list_permission_requests(
+                                rill_bridge_proto::host_v1::ListPermissionRequestsRequest {
+                                    app_id: app.clone().unwrap_or_default(),
+                                    pending_only: *pending_only,
+                                },
+                            )
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("ListPermissionRequests RPC failed: {s}"),
+                            })?
+                            .into_inner();
+                        let human = if resp.requests.is_empty() {
+                            "No permission requests.".to_owned()
+                        } else {
+                            resp.requests
+                                .iter()
+                                .map(|r| {
+                                    format!(
+                                        "{}  app={}  perm={}  status={}  scope={}",
+                                        r.request_id,
+                                        r.app_id,
+                                        r.permission,
+                                        r.status,
+                                        if r.resource_scope.is_empty() {
+                                            "*"
+                                        } else {
+                                            &r.resource_scope
+                                        }
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        Ok((resp.json, human))
+                    }
+                    PermissionCommands::Grants { id } => {
+                        let resp = client
+                            .list_permission_grants(
+                                rill_bridge_proto::host_v1::ListPermissionGrantsRequest {
+                                    app_id: id.clone(),
+                                },
+                            )
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("ListPermissionGrants RPC failed: {s}"),
+                            })?
+                            .into_inner();
+                        let human = if resp.grants.is_empty() {
+                            "No permission grants.".to_owned()
+                        } else {
+                            resp.grants
+                                .iter()
+                                .map(|g| {
+                                    format!(
+                                        "{}  perm={}  kind={}  active={}  scope={}  by={}",
+                                        g.grant_id,
+                                        g.permission,
+                                        g.grant_kind,
+                                        g.active,
+                                        if g.resource_scope.is_empty() {
+                                            "*"
+                                        } else {
+                                            &g.resource_scope
+                                        },
+                                        g.granted_by
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        Ok((resp.json, human))
+                    }
+                    PermissionCommands::Resolve {
+                        request_id,
+                        decision,
+                        ttl_secs,
+                        by,
+                    } => {
+                        let decision_enum = match decision.trim() {
+                            "deny" => rill_bridge_proto::host_v1::PermissionDecision::Deny,
+                            "temporary" => {
+                                rill_bridge_proto::host_v1::PermissionDecision::Temporary
+                            }
+                            "persistent" => {
+                                rill_bridge_proto::host_v1::PermissionDecision::Persistent
+                            }
+                            other => {
+                                return Err(BridgeError::Internal {
+                                    message: format!(
+                                        "invalid decision '{other}' (expected: deny, temporary, persistent)"
+                                    ),
+                                });
+                            }
+                        };
+                        let resp = client
+                            .resolve_permission_request(
+                                rill_bridge_proto::host_v1::ResolvePermissionRequestInput {
+                                    request_id: request_id.clone(),
+                                    decision: decision_enum as i32,
+                                    ttl_seconds: *ttl_secs,
+                                    resolved_by: by.clone(),
+                                },
+                            )
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("ResolvePermissionRequest RPC failed: {s}"),
+                            })?
+                            .into_inner();
+                        let mut human = format!(
+                            "Resolved {} as {}",
+                            request_id,
+                            resp.request
+                                .as_ref()
+                                .map(|r| r.status.as_str())
+                                .unwrap_or("unknown")
+                        );
+                        if resp.restart_required {
+                            human.push_str(&format!(
+                                "\nNote: restart required for running session(s): {}",
+                                resp.affected_sessions.join(", ")
+                            ));
+                        }
+                        Ok((resp.json, human))
+                    }
+                    PermissionCommands::RevokeGrant {
+                        id,
+                        permission,
+                        resource,
+                    } => {
+                        let resp = client
+                            .revoke_permission(
+                                rill_bridge_proto::host_v1::RevokePermissionRequest {
+                                    app_id: id.clone(),
+                                    permission: permission.clone(),
+                                    resource_scope: resource.clone().unwrap_or_default(),
+                                },
+                            )
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("RevokePermission RPC failed: {s}"),
+                            })?
+                            .into_inner();
+                        let human = format!(
+                            "Revoked {} grant(s) (restart_required={})\n{}",
+                            resp.revoked_count, resp.restart_required, resp.note
+                        );
+                        Ok((resp.json, human))
+                    }
+                }
             })?;
             if cli.json {
-                println!("{}", resp.json);
+                println!("{json_out}");
             } else {
-                println!("Application: {}", resp.app_id);
-                if resp.permissions.is_empty() {
-                    println!("Permissions: (none — deny by default)");
-                } else {
-                    println!("Permissions: {}", resp.permissions.join(", "));
-                }
-                println!(
-                    "Allow unsandboxed: {}",
-                    if resp.allow_unsandboxed { "yes" } else { "no" }
-                );
-                if !resp.updated_at.is_empty() {
-                    println!("Updated: {}", resp.updated_at);
-                }
+                println!("{human_out}");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1133,6 +1417,14 @@ fn resolve_daemon_socket(explicit: Option<&std::path::Path>) -> PathBuf {
         return PathBuf::from(xdg).join("rill-bridge/bridge.sock");
     }
     PathBuf::from("/tmp/rill-bridge/bridge.sock")
+}
+
+fn resolve_admin_socket(explicit_bridge_socket: Option<&std::path::Path>) -> PathBuf {
+    let bridge = resolve_daemon_socket(explicit_bridge_socket);
+    match bridge.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("admin.sock"),
+        _ => PathBuf::from("admin.sock"),
+    }
 }
 
 async fn connect_daemon_socket(

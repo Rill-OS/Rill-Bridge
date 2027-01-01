@@ -545,6 +545,71 @@ impl BridgeService {
         self.registry.get_app_policy(app_id)
     }
 
+    /// Persists an unprivileged permission request (never grants permission).
+    pub fn insert_permission_request(
+        &self,
+        req: &rill_bridge_api::PermissionRequestRecord,
+    ) -> BridgeResult<()> {
+        self.registry.insert_permission_request(req)
+    }
+
+    /// Loads a permission request by ID.
+    pub fn get_permission_request(
+        &self,
+        request_id: &str,
+    ) -> BridgeResult<Option<rill_bridge_api::PermissionRequestRecord>> {
+        self.registry.get_permission_request(request_id)
+    }
+
+    /// Lists permission requests, optionally filtered by application ID and pending status.
+    pub fn list_permission_requests(
+        &self,
+        app_id: Option<&AppId>,
+        pending_only: bool,
+    ) -> BridgeResult<Vec<rill_bridge_api::PermissionRequestRecord>> {
+        self.registry.list_permission_requests(app_id, pending_only)
+    }
+
+    /// Atomically resolves a pending permission request and persists its grant/denial record.
+    pub fn resolve_permission_request(
+        &mut self,
+        request_id: &str,
+        status: rill_bridge_api::PermissionRequestStatus,
+        resolved_by: &str,
+        expires_at: Option<chrono::DateTime<Utc>>,
+        grant: &rill_bridge_api::PermissionGrantRecord,
+    ) -> BridgeResult<()> {
+        self.registry
+            .resolve_permission_request(request_id, status, resolved_by, expires_at, grant)
+    }
+
+    /// Inserts a permission grant or explicit denial directly (broker/admin callers only).
+    pub fn insert_permission_grant(
+        &self,
+        grant: &rill_bridge_api::PermissionGrantRecord,
+    ) -> BridgeResult<()> {
+        self.registry.insert_permission_grant(grant)
+    }
+
+    /// Lists all permission grant records for an application (including revoked/expired).
+    pub fn list_permission_grants(
+        &self,
+        app_id: &AppId,
+    ) -> BridgeResult<Vec<rill_bridge_api::PermissionGrantRecord>> {
+        self.registry.list_permission_grants(app_id)
+    }
+
+    /// Revokes matching active permission grants for an application.
+    pub fn revoke_permission_grants(
+        &self,
+        app_id: &AppId,
+        permission: rill_bridge_api::PluginPermission,
+        resource_scope: Option<&str>,
+    ) -> BridgeResult<usize> {
+        self.registry
+            .revoke_permission_grants(app_id, permission, resource_scope)
+    }
+
     /// Creates a [`PluginSupervisor`] rooted under this service's managed `state_dir`.
     pub fn plugin_supervisor(&self, policy: BackoffPolicy) -> BridgeResult<PluginSupervisor> {
         PluginSupervisor::new(self.paths.state_dir.join("plugins"), policy)

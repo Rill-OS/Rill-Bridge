@@ -19,7 +19,7 @@ use rill_bridge_proto::host_v1::{
     LifecycleEventKind, ListSessionsRequest, RemoveAppRequest, UpdateAppPolicyRequest,
     WatchEventsRequest,
 };
-use rill_bridged::{DaemonConfig, reconcile_sessions, serve_daemon};
+use rill_bridged::{DaemonConfig, admin_socket_for, reconcile_sessions, serve_daemon};
 
 async fn connect_daemon(socket: &Path) -> Channel {
     let path: PathBuf = socket.to_path_buf();
@@ -105,6 +105,8 @@ max = 1
         .await
     });
     wait_for_socket(&socket).await;
+    let admin_socket = admin_socket_for(&socket);
+    wait_for_socket(&admin_socket).await;
 
     // Subscribe to lifecycle events before mutating state.
     let ev_ch = connect_daemon(&socket).await;
@@ -130,6 +132,7 @@ max = 1
     }
 
     let mut client = BridgeHostClient::new(connect_daemon(&socket).await);
+    let mut admin = BridgeHostClient::new(connect_daemon(&admin_socket).await);
 
     // Discovery sees plugin as unapproved (never implies automatic trust).
     let plugins = client
@@ -172,8 +175,8 @@ max = 1
         .unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
 
-    // Approve plugin (stores SHA-256 + permissions + approved runners).
-    client
+    // Approve plugin via admin.sock (stores SHA-256 + permissions + approved runners).
+    admin
         .approve_plugin(ApprovePluginRequest {
             plugin_id: "wine".to_owned(),
             approved_runners: vec!["/usr/bin/wine".to_owned()],
@@ -229,8 +232,8 @@ max = 1
         .unwrap_err();
     assert_eq!(denied.code(), Code::PermissionDenied);
 
-    // Remove app emits AppRemoved event.
-    client
+    // Remove app via admin.sock emits AppRemoved event.
+    admin
         .remove_app(RemoveAppRequest {
             id: "demo-app".to_owned(),
             purge_data: true,
@@ -337,8 +340,10 @@ async fn app_policy_grpc_deny_by_default_grant_revoke_and_unsandboxed() {
         .await
     });
     wait_for_socket(&socket).await;
+    let admin_socket = admin_socket_for(&socket);
+    wait_for_socket(&admin_socket).await;
 
-    let mut client = BridgeHostClient::new(connect_daemon(&socket).await);
+    let mut client = BridgeHostClient::new(connect_daemon(&admin_socket).await);
 
     // Missing app returns NotFound.
     let err = client
@@ -502,8 +507,11 @@ max = 1
         .await
     });
     wait_for_socket(&socket).await;
+    let admin_socket = admin_socket_for(&socket);
+    wait_for_socket(&admin_socket).await;
 
     let mut client = BridgeHostClient::new(connect_daemon(&socket).await);
+    let mut admin = BridgeHostClient::new(connect_daemon(&admin_socket).await);
     let mut ev_client = BridgeHostClient::new(connect_daemon(&socket).await);
     let mut ev_stream = ev_client
         .watch_events(WatchEventsRequest {})
@@ -536,7 +544,7 @@ max = 1
         .unwrap();
     }
 
-    client
+    admin
         .approve_plugin(ApprovePluginRequest {
             plugin_id: "reference".to_owned(),
             approved_runners: vec![runner.to_string_lossy().into_owned()],
@@ -544,8 +552,8 @@ max = 1
         .await
         .unwrap();
 
-    // Grant permissions + unsandboxed explicitly via the new gRPC API.
-    client
+    // Grant permissions + unsandboxed explicitly via the broker/admin socket.
+    admin
         .update_app_policy(UpdateAppPolicyRequest {
             id: "true-app".to_owned(),
             grant_permissions: vec!["systemd_scope".to_owned()],

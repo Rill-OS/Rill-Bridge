@@ -105,6 +105,38 @@ CREATE TABLE IF NOT EXISTS app_policies (
 );
 "#,
     },
+    Migration {
+        version: 6,
+        name: "permission_broker_tables",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS permission_requests (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    app_id TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    resource_scope TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolved_by TEXT,
+    expires_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_permission_requests_app ON permission_requests(app_id, status);
+
+CREATE TABLE IF NOT EXISTS permission_grants (
+    grant_id TEXT PRIMARY KEY NOT NULL,
+    app_id TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    grant_kind TEXT NOT NULL,
+    resource_scope TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    revoked_at TEXT,
+    granted_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_permission_grants_app ON permission_grants(app_id, permission, revoked_at);
+"#,
+    },
 ];
 
 /// Applies all pending schema migrations in version order inside transactions.

@@ -1,0 +1,215 @@
+//! Peer authentication and caller authorization boundary for `rill-bridged`.
+//!
+//! Same-UID `SO_PEERCRED` verification alone is **not** treated as authorization
+//! to approve plugins or mutate application permissions. Privileged RPCs require:
+//! 1. Connection on the dedicated `admin.sock` (mode `0600`), **and**
+//! 2. Matching effective UID (`SO_PEERCRED`), **and**
+//! 3. Peer process PID **not** residing inside any managed `rill-app-*.scope` cgroup.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{UnixListener, UnixStream};
+use tonic::Status;
+use tonic::transport::server::Connected;
+use tracing::warn;
+
+/// Derives the sibling `admin.sock` path for a given `bridge.sock` path.
+pub fn admin_socket_for(bridge_socket: &Path) -> PathBuf {
+    match bridge_socket.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("admin.sock"),
+        _ => PathBuf::from("admin.sock"),
+    }
+}
+
+/// Which listener socket accepted a client connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketRole {
+    /// App-facing / unprivileged socket (`bridge.sock`). Cannot approve or mutate policies.
+    Unprivileged,
+    /// Trusted broker/admin socket (`admin.sock`) for `Rill-Security`, `Rill-Shell`, and CLI admin.
+    BrokerAdmin,
+}
+
+/// Effective authorization classification assigned to an IPC connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerKind {
+    /// Trusted same-UID broker/admin outside any managed application scope.
+    BrokerAdmin,
+    /// Same-UID caller connected on `bridge.sock`. Cannot mutate policies or approve plugins.
+    Unprivileged,
+    /// Caller originating from inside a managed `rill-app-*.scope` cgroup.
+    /// Untrusted regardless of which socket was reached.
+    Application,
+}
+
+/// Connection-scoped identity attached via `tonic::Request::extensions()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerContext {
+    pub uid: u32,
+    pub pid: Option<u32>,
+    pub caller_kind: CallerKind,
+    pub app_scope: Option<String>,
+}
+
+/// Parses `/proc/<pid>/cgroup` contents and returns the managed application scope
+/// name (e.g. `rill-app-my-app.scope`) if the process belongs to one.
+pub fn detect_app_scope_from_cgroup(cgroup_contents: &str) -> Option<String> {
+    for line in cgroup_contents.lines() {
+        let path_part = line.split(':').nth(2).unwrap_or(line);
+        for segment in path_part.split('/') {
+            if segment.starts_with("rill-app-") && segment.ends_with(".scope") {
+                return Some(segment.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Reads `/proc/<pid>/cgroup` for a live peer PID to classify managed app callers.
+pub fn detect_peer_app_scope(pid: Option<u32>) -> Option<String> {
+    let pid = pid?;
+    let contents = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    detect_app_scope_from_cgroup(&contents)
+}
+
+/// Enforces that an incoming RPC originates from a trusted broker/admin caller.
+/// Fails closed if `PeerContext` is absent, if the caller is inside an app scope,
+/// or if the connection arrived on the unprivileged `bridge.sock`.
+#[allow(clippy::result_large_err)]
+pub fn require_broker_admin<T>(req: &tonic::Request<T>) -> Result<PeerContext, Status> {
+    let ctx = req
+        .extensions()
+        .get::<PeerContext>()
+        .cloned()
+        .ok_or_else(|| {
+            Status::permission_denied("missing peer authorization context; failing closed")
+        })?;
+    match ctx.caller_kind {
+        CallerKind::BrokerAdmin => Ok(ctx),
+        CallerKind::Application => Err(Status::permission_denied(format!(
+            "privileged RPC refused: caller originates inside managed application scope '{}'",
+            ctx.app_scope.as_deref().unwrap_or("unknown")
+        ))),
+        CallerKind::Unprivileged => Err(Status::permission_denied(
+            "privileged RPC refused: requires trusted broker/admin socket (admin.sock); same-UID verification on bridge.sock is not authorization",
+        )),
+    }
+}
+
+/// `UnixStream` wrapper carrying verified [`PeerContext`] into `tonic` handlers.
+pub struct PeerUnixStream {
+    stream: UnixStream,
+    context: PeerContext,
+}
+
+impl Connected for PeerUnixStream {
+    type ConnectInfo = PeerContext;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.context.clone()
+    }
+}
+
+impl AsyncRead for PeerUnixStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PeerUnixStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Incoming Unix stream wrapper enforcing same-UID `SO_PEERCRED` verification and
+/// classifying callers by socket role and `/proc/<pid>/cgroup` scope membership.
+pub struct AuthorizedIncoming {
+    listener: UnixListener,
+    expected_uid: u32,
+    role: SocketRole,
+}
+
+impl AuthorizedIncoming {
+    pub fn new(listener: UnixListener, expected_uid: u32, role: SocketRole) -> Self {
+        Self {
+            listener,
+            expected_uid,
+            role,
+        }
+    }
+}
+
+impl tokio_stream::Stream for AuthorizedIncoming {
+    type Item = Result<PeerUnixStream, io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match this.listener.poll_accept(cx) {
+                Poll::Ready(Ok((stream, _addr))) => match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == this.expected_uid => {
+                        let pid = cred.pid().and_then(|p| u32::try_from(p).ok());
+                        let app_scope = detect_peer_app_scope(pid);
+                        let caller_kind = if app_scope.is_some() {
+                            CallerKind::Application
+                        } else if this.role == SocketRole::BrokerAdmin {
+                            CallerKind::BrokerAdmin
+                        } else {
+                            CallerKind::Unprivileged
+                        };
+                        return Poll::Ready(Some(Ok(PeerUnixStream {
+                            stream,
+                            context: PeerContext {
+                                uid: cred.uid(),
+                                pid,
+                                caller_kind,
+                                app_scope,
+                            },
+                        })));
+                    }
+                    Ok(cred) => {
+                        warn!(
+                            peer_uid = cred.uid(),
+                            expected_uid = this.expected_uid,
+                            role = ?this.role,
+                            "rejected daemon connection from different UID"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            role = ?this.role,
+                            "rejected daemon connection without peer credentials"
+                        );
+                        continue;
+                    }
+                },
+                Poll::Ready(Err(err)) => return Poll::Ready(Some(Err(err))),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}

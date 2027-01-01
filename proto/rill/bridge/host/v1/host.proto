@@ -16,6 +16,9 @@ enum LifecycleEventKind {
   LIFECYCLE_EVENT_KIND_APP_REMOVED = 4;
   LIFECYCLE_EVENT_KIND_RUNTIME_STATE_CHANGED = 5;
   LIFECYCLE_EVENT_KIND_JOB_PROGRESS = 6;
+  LIFECYCLE_EVENT_KIND_PERMISSION_REQUESTED = 7;
+  LIFECYCLE_EVENT_KIND_PERMISSION_RESOLVED = 8;
+  LIFECYCLE_EVENT_KIND_PERMISSION_REVOKED = 9;
 }
 
 message LifecycleEvent {
@@ -157,6 +160,97 @@ message AppPolicyResponse {
   string json = 5;
 }
 
+message PermissionRequestInput {
+  string app_id = 1;
+  string permission = 2;
+  string resource_scope = 3;
+  string reason = 4;
+}
+
+message PermissionRequestInfo {
+  string request_id = 1;
+  string app_id = 2;
+  string permission = 3;
+  string resource_scope = 4;
+  string reason = 5;
+  string status = 6;
+  string created_at = 7;
+  string resolved_at = 8;
+  string resolved_by = 9;
+  string expires_at = 10;
+  string json = 11;
+}
+
+message ListPermissionRequestsRequest {
+  string app_id = 1;
+  bool pending_only = 2;
+}
+
+message ListPermissionRequestsResponse {
+  repeated PermissionRequestInfo requests = 1;
+  string json = 2;
+}
+
+enum PermissionDecision {
+  PERMISSION_DECISION_UNSPECIFIED = 0;
+  PERMISSION_DECISION_DENY = 1;
+  PERMISSION_DECISION_TEMPORARY = 2;
+  PERMISSION_DECISION_PERSISTENT = 3;
+}
+
+message ResolvePermissionRequestInput {
+  string request_id = 1;
+  PermissionDecision decision = 2;
+  // Duration in seconds when decision == TEMPORARY (must be > 0).
+  uint64 ttl_seconds = 3;
+  // Broker identity recorded for audit (e.g. "rill-security", "rill-shell", "cli-admin").
+  string resolved_by = 4;
+}
+
+message ResolvePermissionRequestResponse {
+  PermissionRequestInfo request = 1;
+  PermissionGrantInfo grant = 2;
+  bool restart_required = 3;
+  repeated string affected_sessions = 4;
+  string json = 5;
+}
+
+message PermissionGrantInfo {
+  string grant_id = 1;
+  string app_id = 2;
+  string permission = 3;
+  string grant_kind = 4;
+  string resource_scope = 5;
+  string created_at = 6;
+  string expires_at = 7;
+  string revoked_at = 8;
+  string granted_by = 9;
+  bool active = 10;
+}
+
+message ListPermissionGrantsRequest {
+  string app_id = 1;
+}
+
+message ListPermissionGrantsResponse {
+  repeated PermissionGrantInfo grants = 1;
+  string json = 2;
+}
+
+message RevokePermissionRequest {
+  string app_id = 1;
+  string permission = 2;
+  string resource_scope = 3;
+}
+
+message RevokePermissionResponse {
+  uint32 revoked_count = 1;
+  bool restart_required = 2;
+  repeated string affected_sessions = 3;
+  string note = 4;
+  string json = 5;
+}
+
 message WatchEventsRequest {}
 
 service BridgeHost {
@@ -168,6 +262,14 @@ service BridgeHost {
   rpc GetApp(GetAppRequest) returns (AppResponse);
   rpc GetAppPolicy(AppPolicyRequest) returns (AppPolicyResponse);
   rpc UpdateAppPolicy(UpdateAppPolicyRequest) returns (AppPolicyResponse);
+  // Unprivileged / application-callable: records a pending request only, never grants.
+  rpc RequestPermission(PermissionRequestInput) returns (PermissionRequestInfo);
+  rpc ListPermissionRequests(ListPermissionRequestsRequest) returns (ListPermissionRequestsResponse);
+  // Broker/admin-socket-only: resolves a pending request (deny, temporary, persistent).
+  rpc ResolvePermissionRequest(ResolvePermissionRequestInput) returns (ResolvePermissionRequestResponse);
+  rpc ListPermissionGrants(ListPermissionGrantsRequest) returns (ListPermissionGrantsResponse);
+  // Broker/admin-socket-only: revokes active grants and reports whether restart is required.
+  rpc RevokePermission(RevokePermissionRequest) returns (RevokePermissionResponse);
   rpc Launch(LaunchAppRequest) returns (SessionResponse);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc StopSession(StopSessionRequest) returns (StopSessionResponse);

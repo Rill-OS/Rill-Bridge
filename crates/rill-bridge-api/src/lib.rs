@@ -6,6 +6,7 @@ pub mod error;
 pub mod manifest;
 pub mod models;
 pub mod paths;
+pub mod permission_broker;
 pub mod runtime;
 
 pub use capabilities::{
@@ -24,4 +25,9 @@ pub use models::{
     RuntimeId, derive_app_id_from_filename,
 };
 pub use paths::{BridgePaths, ensure_within_managed_root, validate_non_empty_path};
+pub use permission_broker::{
+    MAX_REQUEST_REASON_BYTES, MAX_RESOURCE_SCOPE_BYTES, PermissionGrantKind, PermissionGrantRecord,
+    PermissionRequestRecord, PermissionRequestStatus, permission_requires_restart,
+    validate_request_reason, validate_resource_scope,
+};
 pub use runtime::RuntimeAdapter;
