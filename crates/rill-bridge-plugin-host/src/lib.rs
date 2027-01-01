@@ -1,12 +1,17 @@
 //! Plugin host runtime for Rill Bridge: supervisor lifecycle management,
 //! non-blocking async job coordination, and decoupled session reattachment.
 
+pub mod discovery;
 pub mod jobs;
 pub mod launch_plan;
 pub mod sandbox;
 pub mod scope;
 pub mod supervisor;
 pub mod trust;
+
+pub use discovery::{
+    DiscoveredPlugin, default_plugin_dirs, discover_plugins, discover_plugins_with_extra,
+};
 
 pub use jobs::{HostJobEvent, HostJobInfo, JobContext, JobManager, is_terminal};
 pub use launch_plan::{

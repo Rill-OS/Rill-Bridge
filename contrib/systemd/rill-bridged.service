@@ -1,0 +1,14 @@
+[Unit]
+Description=Rill Bridge per-user application runtime daemon
+Documentation=https://github.com/Rill-OS/Rill-Bridge
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/rill-bridged
+Restart=on-failure
+RestartSec=2s
+# Daemon shutdown stops only supervised plugins; running app scopes survive.
+KillMode=process
+
+[Install]
+WantedBy=default.target

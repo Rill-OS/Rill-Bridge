@@ -86,6 +86,13 @@ ALTER TABLE sessions ADD COLUMN boot_id TEXT;
 ALTER TABLE sessions ADD COLUMN scope_invocation_id TEXT;
 "#,
     },
+    Migration {
+        version: 4,
+        name: "plugin_approval_approved_runners",
+        sql: r#"
+ALTER TABLE plugin_approvals ADD COLUMN approved_runners_json TEXT NOT NULL DEFAULT '[]';
+"#,
+    },
 ];
 
 /// Applies all pending schema migrations in version order inside transactions.

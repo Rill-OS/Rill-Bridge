@@ -441,11 +441,25 @@ impl BridgeService {
     // -----------------------------------------------------------------------
 
     /// Computes the SHA-256 digest of a plugin's entrypoint binary and persists explicit
-    /// permission approval in the SQLite registry.
+    /// permission and runner approval in the SQLite registry.
     pub fn approve_plugin(
         &self,
         manifest_path: &Path,
         plugin_dir: &Path,
+    ) -> BridgeResult<PluginApproval> {
+        self.approve_plugin_with_runners(
+            manifest_path,
+            plugin_dir,
+            std::collections::BTreeSet::new(),
+        )
+    }
+
+    /// Computes SHA-256 and persists explicit permission and approved-runner allowlist.
+    pub fn approve_plugin_with_runners(
+        &self,
+        manifest_path: &Path,
+        plugin_dir: &Path,
+        approved_runners: std::collections::BTreeSet<PathBuf>,
     ) -> BridgeResult<PluginApproval> {
         let manifest = PluginManifest::from_file(manifest_path)?;
         let entrypoint = plugin_dir.join(&manifest.entrypoint);
@@ -455,6 +469,7 @@ impl BridgeService {
             plugin_version: manifest.version,
             approved_sha256: Some(digest),
             approved_permissions: manifest.permissions,
+            approved_runners,
             approved_at: Utc::now(),
         };
         self.registry.set_plugin_approval(&approval)?;

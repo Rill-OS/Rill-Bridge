@@ -15,8 +15,34 @@ This repository provides the core Rust libraries, persistent SQLite registry, gR
 - **`rill-bridge-wine`**: Windows PE32/PE32+ header inspection (`pe.rs`), safe Wine runner detection (`detect.rs`), configurable runner path (`WineConfig` / `RILL_BRIDGE_WINE_RUNNER`), and diagnostics.
 - **`rill-plugin-wine`**: Out-of-process gRPC-over-UDS Wine runtime plugin returning declarative `LaunchPlan`s and PE inspection reports.
 - **`rill-bridge-core`**: Orchestration layer (`BridgeService`) uniting directory/file imports, SQLite registry, and the canonical plugin-based launch/stop/reattach pipeline.
-- **`rill-bridge-cli`**: Developer CLI (`rill-bridge`) exposing the full lifecycle with `--json` output on `stdout` and `tracing` logs on `stderr`.
+- **`rill-bridge-cli`**: Developer CLI (`rill-bridge`) acting as a thin client of `rill-bridged` (or standalone with explicit flags), with `--json` output on `stdout` and `tracing` logs on `stderr`.
+- **`rill-bridged`**: Persistent unprivileged per-user gRPC-over-UDS daemon (`$XDG_RUNTIME_DIR/rill-bridge/bridge.sock`, mode `0600` in a `0700` dir, same-user peer credential check) owning the registry, plugin discovery/supervisor, session reconciliation, job manager, and lifecycle event stream.
 - **`rill-bridge-conformance`**: Reusable gRPC-over-UDS conformance suite and minimal reference plugin (`rill-plugin-reference`).
+
+## Daemon & Plugin Discovery
+
+`rill-bridged` exposes a separate host-facing gRPC API (`proto/rill/bridge/host/v1/host.proto`) and can be run under systemd:
+
+```bash
+install -Dm644 contrib/systemd/rill-bridged.service ~/.config/systemd/user/rill-bridged.service
+systemctl --user daemon-reload
+systemctl --user enable --now rill-bridged
+```
+
+Plugins are discovered (without execution or automatic trust) from:
+
+1. `$XDG_DATA_HOME/rill-bridge/plugins` (or `~/.local/share/rill-bridge/plugins`)
+2. `/usr/local/share/rill-bridge/plugins`
+3. `/usr/share/rill-bridge/plugins`
+
+Once a plugin is approved via `rill-bridged` (`ApprovePlugin` stores SHA-256, permissions, and approved runner paths in SQLite), launching requires no repeated flags:
+
+```bash
+rill-bridge launch my-app --disable-mono-gecko
+rill-bridge events --json
+```
+
+Graceful shutdown (`SIGINT`/`SIGTERM` or `KillMode=process`) stops supervised plugins and removes `bridge.sock` without terminating running application scopes.
 
 ## Canonical Application Lifecycle
 

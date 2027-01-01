@@ -11,10 +11,16 @@ pub const PROTOCOL_VERSION_CURRENT: u32 = 1;
 /// Oldest protocol version still supported by this host.
 pub const PROTOCOL_VERSION_MIN_SUPPORTED: u32 = 1;
 
-/// Generated gRPC client/server code and messages for `rill.bridge.v1`.
+/// Generated gRPC client/server code and messages for `rill.bridge.v1` (plugin protocol).
 #[allow(clippy::result_large_err)]
 pub mod v1 {
     tonic::include_proto!("rill.bridge.v1");
+}
+
+/// Generated gRPC client/server code and messages for `rill.bridge.host.v1` (daemon host API).
+#[allow(clippy::result_large_err)]
+pub mod host_v1 {
+    tonic::include_proto!("rill.bridge.host.v1");
 }
 
 /// Negotiates the highest mutually supported protocol version between host and plugin.

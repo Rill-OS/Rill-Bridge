@@ -23,6 +23,7 @@ pub struct PluginApproval {
     pub plugin_version: String,
     pub approved_sha256: Option<String>,
     pub approved_permissions: BTreeSet<PluginPermission>,
+    pub approved_runners: BTreeSet<PathBuf>,
     pub approved_at: DateTime<Utc>,
 }
 
@@ -486,23 +487,34 @@ ORDER BY started_at ASC
     // Plugin trust / permission approvals
     // -----------------------------------------------------------------------
 
-    /// Saves or updates explicit user permission/hash approval for a plugin.
+    /// Saves or updates explicit user permission/hash/runner approval for a plugin.
     pub fn set_plugin_approval(&self, approval: &PluginApproval) -> BridgeResult<()> {
         let perms_json = serde_json::to_string(&approval.approved_permissions).map_err(|e| {
             BridgeError::RegistryError {
                 message: format!("failed to serialize approved permissions: {e}"),
             }
         })?;
+        let runner_strs: Vec<String> = approval
+            .approved_runners
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let runners_json =
+            serde_json::to_string(&runner_strs).map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to serialize approved runners: {e}"),
+            })?;
         self.conn
             .execute(
                 r#"
 INSERT INTO plugin_approvals (
-    plugin_id, plugin_version, approved_sha256, approved_permissions_json, approved_at
-) VALUES (?1, ?2, ?3, ?4, ?5)
+    plugin_id, plugin_version, approved_sha256, approved_permissions_json,
+    approved_runners_json, approved_at
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
 ON CONFLICT(plugin_id) DO UPDATE SET
     plugin_version = excluded.plugin_version,
     approved_sha256 = excluded.approved_sha256,
     approved_permissions_json = excluded.approved_permissions_json,
+    approved_runners_json = excluded.approved_runners_json,
     approved_at = excluded.approved_at
 "#,
                 params![
@@ -510,6 +522,7 @@ ON CONFLICT(plugin_id) DO UPDATE SET
                     approval.plugin_version,
                     approval.approved_sha256,
                     perms_json,
+                    runners_json,
                     approval.approved_at.to_rfc3339(),
                 ],
             )
@@ -531,7 +544,8 @@ ON CONFLICT(plugin_id) DO UPDATE SET
             .conn
             .query_row(
                 r#"
-SELECT plugin_id, plugin_version, approved_sha256, approved_permissions_json, approved_at
+SELECT plugin_id, plugin_version, approved_sha256, approved_permissions_json,
+       approved_runners_json, approved_at
 FROM plugin_approvals
 WHERE plugin_id = ?1
 "#,
@@ -541,12 +555,14 @@ WHERE plugin_id = ?1
                     let plugin_version: String = row.get(1)?;
                     let approved_sha256: Option<String> = row.get(2)?;
                     let perms_json: String = row.get(3)?;
-                    let approved_at_str: String = row.get(4)?;
+                    let runners_json: String = row.get(4)?;
+                    let approved_at_str: String = row.get(5)?;
                     Ok((
                         id_str,
                         plugin_version,
                         approved_sha256,
                         perms_json,
+                        runners_json,
                         approved_at_str,
                     ))
                 },
@@ -556,7 +572,14 @@ WHERE plugin_id = ?1
                 message: format!("failed to query approval for plugin '{plugin_id}': {e}"),
             })?;
 
-        let Some((id_str, plugin_version, approved_sha256, perms_json, approved_at_str)) = row
+        let Some((
+            id_str,
+            plugin_version,
+            approved_sha256,
+            perms_json,
+            runners_json,
+            approved_at_str,
+        )) = row
         else {
             return Ok(None);
         };
@@ -565,12 +588,18 @@ WHERE plugin_id = ?1
             .map_err(|e| BridgeError::RegistryError {
                 message: format!("invalid approved_permissions_json for '{plugin_id}': {e}"),
             })?;
+        let runner_strs: Vec<String> =
+            serde_json::from_str(&runners_json).map_err(|e| BridgeError::RegistryError {
+                message: format!("invalid approved_runners_json for '{plugin_id}': {e}"),
+            })?;
+        let approved_runners = runner_strs.into_iter().map(PathBuf::from).collect();
 
         Ok(Some(PluginApproval {
             plugin_id: RuntimeId::parse(id_str)?,
             plugin_version,
             approved_sha256,
             approved_permissions,
+            approved_runners,
             approved_at: parse_dt(&approved_at_str, "approved_at")?,
         }))
     }
@@ -798,7 +827,7 @@ mod tests {
         assert_eq!(reg.list().unwrap().len(), 1);
         let check = reg.health_check();
         assert_eq!(check.status, rill_bridge_api::CheckStatus::Pass);
-        assert!(check.message.contains("schema v3"));
+        assert!(check.message.contains("schema v4"));
     }
 
     #[test]
@@ -848,6 +877,7 @@ mod tests {
             plugin_version: "0.1.0".to_owned(),
             approved_sha256: Some("a".repeat(64)),
             approved_permissions: BTreeSet::from([PluginPermission::SystemdScope]),
+            approved_runners: BTreeSet::from([PathBuf::from("/usr/bin/wine")]),
             approved_at: now,
         };
         reg.set_plugin_approval(&approval).unwrap();

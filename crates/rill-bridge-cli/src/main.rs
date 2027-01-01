@@ -25,6 +25,10 @@ struct Cli {
     #[arg(long, global = true, env = "RILL_BRIDGE_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Override the Rill Bridge daemon Unix socket (defaults to $XDG_RUNTIME_DIR/rill-bridge/bridge.sock)
+    #[arg(long, global = true, env = "RILL_BRIDGE_SOCKET")]
+    socket: Option<PathBuf>,
+
     /// Override the Wine runner executable (defaults to 'wine' or RILL_BRIDGE_WINE_RUNNER)
     #[arg(long, global = true, env = "RILL_BRIDGE_WINE_RUNNER")]
     wine_runner: Option<PathBuf>,
@@ -99,13 +103,13 @@ enum Commands {
         /// Registered application identifier
         id: String,
 
-        /// Path to the runtime plugin manifest (plugin.toml)
+        /// Path to the runtime plugin manifest (optional when rill-bridged is running)
         #[arg(long)]
-        manifest: PathBuf,
+        manifest: Option<PathBuf>,
 
-        /// Plugin root directory containing the relative entrypoint
+        /// Plugin root directory containing the relative entrypoint (optional when rill-bridged is running)
         #[arg(long)]
-        plugin_dir: PathBuf,
+        plugin_dir: Option<PathBuf>,
 
         /// Explicitly approved runner executable(s) allowed in the plugin's LaunchPlan
         #[arg(long = "allow-runner")]
@@ -163,6 +167,9 @@ enum Commands {
         /// Optional runtime plugin identifier (e.g. reference, wine)
         runtime: Option<String>,
     },
+
+    /// Stream structured application lifecycle events from rill-bridged
+    Events,
 }
 
 #[derive(Debug, Subcommand)]
@@ -556,6 +563,43 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
             no_sandbox,
             args,
         } => {
+            // Thin-client path: when --manifest/--plugin-dir are omitted, delegate to rill-bridged
+            // using discovered plugin manifests and persisted runner/permission approvals.
+            let (Some(manifest), Some(plugin_dir)) = (manifest.as_ref(), plugin_dir.as_ref())
+            else {
+                let sock = resolve_daemon_socket(cli.socket.as_deref());
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| BridgeError::Internal {
+                        message: format!("failed to start Tokio runtime: {e}"),
+                    })?;
+                let json = rt.block_on(async {
+                    let ch = connect_daemon_socket(&sock).await?;
+                    let mut client =
+                        rill_bridge_proto::host_v1::bridge_host_client::BridgeHostClient::new(ch);
+                    let resp = client
+                        .launch(rill_bridge_proto::host_v1::LaunchAppRequest {
+                            id: id.clone(),
+                            session_id: session_id.clone().unwrap_or_default(),
+                            args: args.clone(),
+                            env: Default::default(),
+                            disable_mono_gecko: *disable_mono_gecko,
+                            no_scope: *no_scope,
+                            no_sandbox: *no_sandbox,
+                        })
+                        .await
+                        .map_err(|s| BridgeError::RuntimeUnavailable {
+                            id: RuntimeId::wine(),
+                            reason: format!("daemon launch RPC failed: {s}"),
+                        })?
+                        .into_inner();
+                    Ok::<String, BridgeError>(resp.json)
+                })?;
+                println!("{json}");
+                return Ok(ExitCode::SUCCESS);
+            };
+
             let app_id = AppId::parse(id)?;
             let app = service.info(&app_id)?;
             let sid = session_id.clone().unwrap_or_else(|| {
@@ -867,7 +911,94 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+
+        Commands::Events => {
+            let sock = resolve_daemon_socket(cli.socket.as_deref());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| BridgeError::Internal {
+                    message: format!("failed to start Tokio runtime: {e}"),
+                })?;
+            rt.block_on(async {
+                use tokio_stream::StreamExt;
+                let ch = connect_daemon_socket(&sock).await?;
+                let mut client =
+                    rill_bridge_proto::host_v1::bridge_host_client::BridgeHostClient::new(ch);
+                let mut stream = client
+                    .watch_events(rill_bridge_proto::host_v1::WatchEventsRequest {})
+                    .await
+                    .map_err(|s| BridgeError::Internal {
+                        message: format!("WatchEvents RPC failed: {s}"),
+                    })?
+                    .into_inner();
+                while let Some(item) = stream.next().await {
+                    let ev = item.map_err(|s| BridgeError::Internal {
+                        message: format!("event stream error: {s}"),
+                    })?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "kind": ev.kind,
+                                "app_id": ev.app_id,
+                                "runtime_id": ev.runtime_id,
+                                "session_id": ev.session_id,
+                                "message": ev.message,
+                                "timestamp": ev.timestamp,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "[{}] kind={} app={} runtime={} session={} {}",
+                            ev.timestamp,
+                            ev.kind,
+                            ev.app_id,
+                            ev.runtime_id,
+                            ev.session_id,
+                            ev.message
+                        );
+                    }
+                }
+                Ok::<(), BridgeError>(())
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn resolve_daemon_socket(explicit: Option<&std::path::Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("rill-bridge/bridge.sock");
+    }
+    PathBuf::from("/tmp/rill-bridge/bridge.sock")
+}
+
+async fn connect_daemon_socket(
+    socket_path: &std::path::Path,
+) -> BridgeResult<tonic::transport::Channel> {
+    let path = socket_path.to_path_buf();
+    tonic::transport::Endpoint::try_from("http://[::]:50051")
+        .map_err(|e| BridgeError::Internal {
+            message: format!("failed to build daemon endpoint: {e}"),
+        })?
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let path = path.clone();
+            async move {
+                let stream = tokio::net::UnixStream::connect(path).await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .map_err(|e| BridgeError::Internal {
+            message: format!(
+                "failed to connect to rill-bridged at {}: {e}",
+                socket_path.display()
+            ),
+        })
 }
 
 fn status_label(status: CheckStatus) -> &'static str {

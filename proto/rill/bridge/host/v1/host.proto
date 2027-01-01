@@ -1,0 +1,157 @@
+syntax = "proto3";
+
+package rill.bridge.host.v1;
+
+// Host-facing gRPC API served by `rill-bridged` over
+// `$XDG_RUNTIME_DIR/rill-bridge/bridge.sock`.
+//
+// This contract is intentionally separate from the plugin protocol
+// (`rill.bridge.v1` in `proto/rill/bridge/v1/bridge.proto`).
+
+enum LifecycleEventKind {
+  LIFECYCLE_EVENT_KIND_UNSPECIFIED = 0;
+  LIFECYCLE_EVENT_KIND_APP_IMPORTED = 1;
+  LIFECYCLE_EVENT_KIND_APP_LAUNCHED = 2;
+  LIFECYCLE_EVENT_KIND_APP_EXITED = 3;
+  LIFECYCLE_EVENT_KIND_APP_REMOVED = 4;
+  LIFECYCLE_EVENT_KIND_RUNTIME_STATE_CHANGED = 5;
+  LIFECYCLE_EVENT_KIND_JOB_PROGRESS = 6;
+}
+
+message LifecycleEvent {
+  LifecycleEventKind kind = 1;
+  string app_id = 2;
+  string runtime_id = 3;
+  string session_id = 4;
+  string job_id = 5;
+  uint32 progress_percent = 6;
+  string message = 7;
+  string timestamp = 8;
+}
+
+message Empty {}
+
+message DoctorResponse {
+  bool healthy = 1;
+  string json = 2;
+}
+
+message RuntimesResponse {
+  string json = 1;
+}
+
+message InspectAppRequest {
+  string path = 1;
+}
+
+message InspectAppResponse {
+  string json = 1;
+}
+
+message ImportAppRequest {
+  string source_path = 1;
+  string executable_rel = 2;
+  string id = 3;
+  string name = 4;
+  string version = 5;
+  string runtime_id = 6;
+  bool copy_to_managed = 7;
+  bool prepare_env = 8;
+}
+
+message AppResponse {
+  string json = 1;
+}
+
+message ListAppsResponse {
+  string json = 1;
+}
+
+message GetAppRequest {
+  string id = 1;
+}
+
+message LaunchAppRequest {
+  string id = 1;
+  string session_id = 2;
+  repeated string args = 3;
+  map<string, string> env = 4;
+  bool disable_mono_gecko = 5;
+  bool no_scope = 6;
+  bool no_sandbox = 7;
+}
+
+message SessionResponse {
+  string json = 1;
+}
+
+message ListSessionsRequest {
+  string runtime_id = 1;
+}
+
+message ListSessionsResponse {
+  string json = 1;
+}
+
+message StopSessionRequest {
+  string session_id = 1;
+  bool force = 2;
+}
+
+message StopSessionResponse {
+  string session_id = 1;
+  bool stopped = 2;
+}
+
+message RemoveAppRequest {
+  string id = 1;
+  bool purge_data = 2;
+}
+
+message RemoveAppResponse {
+  string json = 1;
+}
+
+message DiscoveredPluginInfo {
+  string id = 1;
+  string version = 2;
+  string display_name = 3;
+  string manifest_path = 4;
+  string plugin_dir = 5;
+  bool approved = 6;
+  string approved_sha256 = 7;
+  repeated string approved_permissions = 8;
+  repeated string approved_runners = 9;
+  string supervisor_state = 10;
+}
+
+message ListPluginsResponse {
+  repeated DiscoveredPluginInfo plugins = 1;
+}
+
+message ApprovePluginRequest {
+  string plugin_id = 1;
+  repeated string approved_runners = 2;
+}
+
+message ApprovePluginResponse {
+  string json = 1;
+}
+
+message WatchEventsRequest {}
+
+service BridgeHost {
+  rpc Doctor(Empty) returns (DoctorResponse);
+  rpc ListRuntimes(Empty) returns (RuntimesResponse);
+  rpc Inspect(InspectAppRequest) returns (InspectAppResponse);
+  rpc Import(ImportAppRequest) returns (AppResponse);
+  rpc ListApps(Empty) returns (ListAppsResponse);
+  rpc GetApp(GetAppRequest) returns (AppResponse);
+  rpc Launch(LaunchAppRequest) returns (SessionResponse);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc StopSession(StopSessionRequest) returns (StopSessionResponse);
+  rpc RemoveApp(RemoveAppRequest) returns (RemoveAppResponse);
+  rpc ListPlugins(Empty) returns (ListPluginsResponse);
+  rpc ApprovePlugin(ApprovePluginRequest) returns (ApprovePluginResponse);
+  rpc WatchEvents(WatchEventsRequest) returns (stream LifecycleEvent);
+}

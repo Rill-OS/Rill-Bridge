@@ -149,6 +149,7 @@ sha256 = "{sha}"
             plugin_version: "0.1.0".to_owned(),
             approved_sha256: Some(sha.clone()),
             approved_permissions: BTreeSet::from([PluginPermission::SystemdScope]),
+            approved_runners: BTreeSet::new(),
             approved_at: Utc::now(),
         };
         let res = verify_plugin_trust(&manifest, &bin, Some(&partial)).unwrap();
