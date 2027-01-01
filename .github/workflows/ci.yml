@@ -44,6 +44,9 @@ jobs:
   security:
     name: Security Audit, Deny, Fuzz & Auth Regression
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
 
     steps:
       - name: Checkout repository
@@ -62,6 +65,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          fail-on-warnings: false
 
       - name: Policy & advisory check (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
