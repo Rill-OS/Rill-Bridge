@@ -1311,7 +1311,7 @@ impl BridgeHost for BridgeDaemon {
                 );
             }
         });
-        let overlays = rill_bridge_core::resolve_prefix_overlays(&host_prefix_dir);
+        let overlays = rill_bridge_core::resolve_prefix_overlays(&host_prefix_dir, &appfs_paths);
         let mut session = tokio::task::spawn_blocking(move || {
             rill_bridge_plugin_host::spawn_launch_plan_with_overlays(
                 &plan,

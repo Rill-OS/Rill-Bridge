@@ -24,25 +24,56 @@ use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
 use rill_bridge_registry::{AppPolicy, PluginApproval, SqliteRegistry};
 use rill_bridge_wine::{WineConfig, WineRuntime};
 
-/// Resolves persistent kernel OverlayFS mounts for `prefix_dir` if the app uses
-/// a shared base (`<prefix>/.rill-overlay/lower_dir` metadata or manifest).
-/// Returns an empty `Vec` for conventional standalone prefixes.
-pub fn resolve_prefix_overlays(prefix_dir: &Path) -> Vec<rill_bridge_plugin_host::OverlayMount> {
+/// Resolves persistent kernel OverlayFS mounts for `prefix_dir` strictly from a
+/// validated host-controlled `base_key` inside `paths.data_dir/runtime-store/bases/`.
+///
+/// Arbitrary `lower_path` metadata is never trusted: `base_key` must be a safe
+/// single path segment and the resolved `lower_dir` must stay strictly inside
+/// the host-managed bases root.
+pub fn resolve_prefix_overlays(
+    prefix_dir: &Path,
+    paths: &BridgePaths,
+) -> Vec<rill_bridge_plugin_host::OverlayMount> {
     let ov_root = prefix_dir.join(".rill-overlay");
     let upper = ov_root.join("upper");
     let work = ov_root.join("work");
-    let lower_meta = ov_root.join("lower_path");
+    let key_meta = ov_root.join("base_key");
     let merged = prefix_dir.join("drive_c").join("windows");
-    if let Ok(raw) = fs::read_to_string(&lower_meta) {
-        let lower = PathBuf::from(raw.trim());
-        if lower.is_dir() && upper.is_dir() && work.is_dir() && merged.is_dir() {
-            return vec![rill_bridge_plugin_host::OverlayMount {
-                lower_dir: lower,
-                upper_dir: upper,
-                work_dir: work,
-                merged_target: merged,
-            }];
-        }
+    let Ok(raw_key) = fs::read_to_string(&key_meta) else {
+        return Vec::new();
+    };
+    let key = raw_key.trim();
+    if key.is_empty()
+        || key == "."
+        || key == ".."
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        warn!(
+            prefix = %prefix_dir.display(),
+            "ignoring invalid overlay base_key metadata"
+        );
+        return Vec::new();
+    }
+    let bases_root = paths.data_dir.join("runtime-store").join("bases");
+    let candidate_base = bases_root.join(key);
+    let Ok(verified_base) = ensure_within_managed_root(&candidate_base, &bases_root) else {
+        warn!(
+            prefix = %prefix_dir.display(),
+            base_key = %key,
+            "ignoring overlay base_key outside managed runtime-store root"
+        );
+        return Vec::new();
+    };
+    let lower = verified_base.join("drive_c").join("windows");
+    if lower.is_dir() && upper.is_dir() && work.is_dir() && merged.is_dir() {
+        return vec![rill_bridge_plugin_host::OverlayMount {
+            lower_dir: lower,
+            upper_dir: upper,
+            work_dir: work,
+            merged_target: merged,
+        }];
     }
     Vec::new()
 }
@@ -938,7 +969,7 @@ impl BridgeService {
             .state_dir
             .join("logs")
             .join(format!("{session_id}.log"));
-        let overlays = resolve_prefix_overlays(&host_prefix_dir);
+        let overlays = resolve_prefix_overlays(&host_prefix_dir, &self.paths);
         let session = rill_bridge_plugin_host::spawn_launch_plan_with_overlays(
             &plan,
             &policy,

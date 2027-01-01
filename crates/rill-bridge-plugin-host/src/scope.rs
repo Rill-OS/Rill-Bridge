@@ -561,41 +561,54 @@ pub fn spawn_launch_plan_with_overlays(
     }
 
     // Hold any acquired OverlayFS workdir locks for the exact lifetime of the child process.
+    // Fail closed if any lock file cannot be opened or is already held.
     let mut overlay_lock_files: Vec<fs::File> = Vec::with_capacity(overlays.len());
     for ov in overlays {
-        if let Some(ov_root) = ov.work_dir.parent() {
-            let lock_path = ov_root.join(".overlay.lock");
-            if let Ok(lock_file) = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-            {
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::unix::io::AsRawFd;
-                    let fd = lock_file.as_raw_fd();
-                    unsafe extern "C" {
-                        fn flock(fd: i32, operation: i32) -> i32;
-                    }
-                    let rc = unsafe {
-                        flock(fd, 2 /* LOCK_EX */ | 4 /* LOCK_NB */)
-                    };
-                    if rc != 0 {
-                        return Err(BridgeError::LaunchFailed {
-                            app_id: app_id.clone(),
-                            message: format!(
-                                "overlay workdir '{}' is already locked by another active session",
-                                ov_root.display()
-                            ),
-                            stderr: None,
-                        });
-                    }
-                }
-                overlay_lock_files.push(lock_file);
+        let ov_root = ov
+            .work_dir
+            .parent()
+            .ok_or_else(|| BridgeError::LaunchFailed {
+                app_id: app_id.clone(),
+                message: format!(
+                    "overlay workdir '{}' has no parent directory for lock acquisition",
+                    ov.work_dir.display()
+                ),
+                stderr: None,
+            })?;
+        let lock_path = ov_root.join(".overlay.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| BridgeError::LaunchFailed {
+                app_id: app_id.clone(),
+                message: format!("failed to open overlay lock '{}': {e}", lock_path.display()),
+                stderr: None,
+            })?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = lock_file.as_raw_fd();
+            unsafe extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            let rc = unsafe {
+                flock(fd, 2 /* LOCK_EX */ | 4 /* LOCK_NB */)
+            };
+            if rc != 0 {
+                return Err(BridgeError::LaunchFailed {
+                    app_id: app_id.clone(),
+                    message: format!(
+                        "overlay workdir '{}' is already locked by another active session",
+                        ov_root.display()
+                    ),
+                    stderr: None,
+                });
             }
         }
+        overlay_lock_files.push(lock_file);
     }
 
     let mut child = cmd.spawn().map_err(|e| BridgeError::LaunchFailed {
