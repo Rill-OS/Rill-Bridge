@@ -1120,6 +1120,7 @@ dependencies = [
  "rill-bridge-core",
  "rill-bridge-plugin-host",
  "rill-bridge-proto",
+ "rill-bridge-registry",
  "serde",
  "serde_json",
  "tempfile",
