@@ -19,8 +19,8 @@ pub use launch_plan::{
     resolve_effective_mounts, validate_launch_plan,
 };
 pub use sandbox::{
-    build_app_bwrap_args, build_bwrap_args, build_bwrap_args_with_options, bwrap_available,
-    runtime_install_root,
+    OverlayMount, build_app_bwrap_args, build_app_bwrap_args_with_overlays, build_bwrap_args,
+    build_bwrap_args_with_options, bwrap_available, runtime_install_root,
 };
 pub use scope::{
     ExitCallback, MAX_DIAGNOSTIC_BYTES, MAX_LOG_BYTES, ReattachOutcome, build_systemd_scope_args,

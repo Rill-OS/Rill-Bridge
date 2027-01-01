@@ -173,12 +173,49 @@ pub fn build_bwrap_args_with_options(
     args
 }
 
+/// Host-validated kernel OverlayFS mount passed directly to Bubblewrap
+/// (`--overlay-src <lower> --overlay <upper> <work> <merged>`).
+/// Enables zero-root, zero-FUSE shared runtime storage on `ext4`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayMount {
+    pub lower_dir: PathBuf,
+    pub upper_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub merged_target: PathBuf,
+}
+
+impl OverlayMount {
+    pub fn to_bwrap_args(&self) -> Vec<String> {
+        vec![
+            "--overlay-src".to_owned(),
+            self.lower_dir.to_string_lossy().into_owned(),
+            "--overlay".to_owned(),
+            self.upper_dir.to_string_lossy().into_owned(),
+            self.work_dir.to_string_lossy().into_owned(),
+            self.merged_target.to_string_lossy().into_owned(),
+        ]
+    }
+}
+
 /// Builds an explicit `bwrap` argument list for running an **application** inside its own
 /// sandbox derived strictly from approved permissions and validated `LaunchPlanMount` entries.
 pub fn build_app_bwrap_args(
     command: &Path,
     app_args: &[String],
     mounts: &[LaunchPlanMount],
+    approved_permissions: &BTreeSet<PluginPermission>,
+    home_dir: Option<&Path>,
+) -> Vec<String> {
+    build_app_bwrap_args_with_overlays(command, app_args, mounts, &[], approved_permissions, home_dir)
+}
+
+/// Extended variant of [`build_app_bwrap_args`] that also mounts host-validated
+/// kernel OverlayFS layers (shared read-only lower + private writable upper/work).
+pub fn build_app_bwrap_args_with_overlays(
+    command: &Path,
+    app_args: &[String],
+    mounts: &[LaunchPlanMount],
+    overlays: &[OverlayMount],
     approved_permissions: &BTreeSet<PluginPermission>,
     home_dir: Option<&Path>,
 ) -> Vec<String> {
@@ -218,6 +255,10 @@ pub fn build_app_bwrap_args(
         args.push(flag.to_owned());
         args.push(mount.host_path.clone());
         args.push(target.clone());
+    }
+
+    for overlay in overlays {
+        args.extend(overlay.to_bwrap_args());
     }
 
     if let Some(home) = home_dir {
