@@ -174,7 +174,29 @@ enum PluginCommands {
         #[arg(last = true)]
         args: Vec<String>,
 
-        /// Disable bubblewrap sandbox wrapping (debugging/tests only)
+        /// Explicitly approved runner executable(s) allowed in the plugin's LaunchPlan
+        #[arg(long = "allow-runner")]
+        allow_runners: Vec<PathBuf>,
+
+        /// Opt out of systemd-run --user --scope isolation
+        #[arg(long)]
+        no_scope: bool,
+
+        /// Opt out of bubblewrap sandbox wrapping for both plugin and app
+        #[arg(long)]
+        no_sandbox: bool,
+    },
+
+    /// Start (or connect to) a plugin and reattach all active host-tracked sessions from SQLite
+    Reattach {
+        /// Path to plugin.toml
+        manifest: PathBuf,
+
+        /// Plugin root directory containing the relative entrypoint
+        #[arg(long)]
+        plugin_dir: PathBuf,
+
+        /// Opt out of bubblewrap sandbox wrapping
         #[arg(long)]
         no_sandbox: bool,
     },
@@ -601,13 +623,22 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                 session_id,
                 executable,
                 args,
+                allow_runners,
+                no_scope,
                 no_sandbox,
             } => {
                 let app_id = AppId::parse(app_id)?;
-                let mut policy = rill_bridge_plugin_host::BackoffPolicy::default();
-                if *no_sandbox {
-                    policy.sandbox_mode = rill_bridge_plugin_host::SandboxMode::Disabled;
-                }
+                let sandbox_mode = if *no_sandbox {
+                    rill_bridge_plugin_host::SandboxMode::Disabled
+                } else {
+                    rill_bridge_plugin_host::SandboxMode::Required
+                };
+                let policy = rill_bridge_plugin_host::BackoffPolicy {
+                    sandbox_mode,
+                    ..Default::default()
+                };
+                let approved_runners: std::collections::BTreeSet<PathBuf> =
+                    allow_runners.iter().cloned().collect();
                 let supervisor = service.plugin_supervisor(policy)?;
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -623,7 +654,9 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                     &app_id,
                     executable,
                     args,
-                    false,
+                    approved_runners,
+                    !*no_scope,
+                    sandbox_mode,
                 ))?;
                 if cli.json {
                     print_json(&session)?;
@@ -636,6 +669,58 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                         session.pid,
                         session.unit_name
                     );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            PluginCommands::Reattach {
+                manifest,
+                plugin_dir,
+                no_sandbox,
+            } => {
+                let parsed = rill_bridge_api::PluginManifest::from_file(manifest)?;
+                let runtime_id = parsed.id.clone();
+                let sandbox_mode = if *no_sandbox {
+                    rill_bridge_plugin_host::SandboxMode::Disabled
+                } else {
+                    rill_bridge_plugin_host::SandboxMode::Required
+                };
+                let policy = rill_bridge_plugin_host::BackoffPolicy {
+                    sandbox_mode,
+                    ..Default::default()
+                };
+                let supervisor = service.plugin_supervisor(policy)?;
+                supervisor.register_manifest(parsed, plugin_dir)?;
+                let approval = service.plugin_approval(&runtime_id)?;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| BridgeError::Internal {
+                        message: format!("failed to start Tokio runtime: {e}"),
+                    })?;
+                let outcomes = rt.block_on(async {
+                    let socket = supervisor
+                        .ensure_started(&runtime_id, approval.as_ref())
+                        .await?;
+                    service.reattach_plugin_sessions(&socket, &runtime_id).await
+                })?;
+                if cli.json {
+                    let items: Vec<_> = outcomes
+                        .iter()
+                        .map(|o| {
+                            serde_json::json!({
+                                "session_id": o.session_id,
+                                "attached": o.attached,
+                                "message": o.message,
+                            })
+                        })
+                        .collect();
+                    print_json(&items)?;
+                } else if outcomes.is_empty() {
+                    println!("No active sessions to reattach for '{runtime_id}'.");
+                } else {
+                    for o in outcomes {
+                        println!("{}  attached={}  {}", o.session_id, o.attached, o.message);
+                    }
                 }
                 Ok(ExitCode::SUCCESS)
             }

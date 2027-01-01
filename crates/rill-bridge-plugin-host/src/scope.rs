@@ -1,10 +1,7 @@
-//! Decoupled application lifetime helpers (`systemd-run --user --scope` + reattach).
-//!
-//! By launching applications inside their own systemd user scope (cgroup) rather than as
-//! child processes of a plugin, a plugin crash will not terminate running apps. Once the
-//! supervisor restarts the plugin, [`reattach_active_sessions`] replays host-tracked
-//! sessions from SQLite via `RuntimeCore::Reattach`.
+//! Decoupled application lifetime helpers (`systemd-run --user --scope`, `bwrap` app
+//! sandboxing, PID start-time verification, and reattach).
 
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -13,7 +10,9 @@ use rill_bridge_api::{AppId, BridgeError, BridgeResult, RuntimeId, SessionRecord
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
 use rill_bridge_proto::v1::{LaunchPlan, ReattachRequest};
 
-use crate::supervisor::connect_unix_socket;
+use crate::launch_plan::{LaunchPolicy, validate_launch_plan};
+use crate::sandbox::{build_app_bwrap_args, bwrap_available};
+use crate::supervisor::{SandboxMode, connect_unix_socket};
 
 /// Generates a deterministic, safe systemd scope unit name for a session ID.
 pub fn unit_name_for_session(session_id: &str) -> String {
@@ -56,34 +55,113 @@ pub fn systemd_run_available() -> bool {
     std::env::split_paths(&path_var).any(|dir| dir.join("systemd-run").is_file())
 }
 
-/// Validates a plugin-provided [`LaunchPlan`] and spawns the application **on the host**
-/// inside its own detached process group (or `systemd-run --user --scope` when preferred
-/// and available) so killing the plugin process cannot kill the running app.
+/// Reads the Linux kernel process start time (field 22 of `/proc/<pid>/stat`, in clock ticks).
+///
+/// Comparing this value alongside the PID prevents false matches after PID reuse.
+pub fn read_proc_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Process comm name is enclosed in parentheses and may itself contain spaces or ')'.
+    let rparen = stat.rfind(')')?;
+    let after_comm = stat.get(rparen + 2..)?;
+    // Field 3 (state) is index 0 after ') ', so field 22 (starttime) is index 19.
+    let start_str = after_comm.split_whitespace().nth(19)?;
+    start_str.parse::<u64>().ok()
+}
+
+/// Returns `true` when `pid` is alive **and** (if `expected_start_time` is provided)
+/// has the exact same kernel start time, preventing PID reuse spoofing.
+pub fn is_pid_alive_verified(pid: u32, expected_start_time: Option<u64>) -> bool {
+    let Some(actual) = read_proc_start_time(pid) else {
+        return false;
+    };
+    match expected_start_time {
+        Some(expected) => actual == expected,
+        None => true,
+    }
+}
+
+/// Backwards-compatible wrapper checking whether `pid` exists in `/proc`.
+pub fn is_pid_alive(pid: u32) -> bool {
+    read_proc_start_time(pid).is_some()
+}
+
+/// Validates a plugin-provided [`LaunchPlan`] against `policy`, wraps the application in
+/// its own `bwrap` sandbox (according to `sandbox_mode`) and `systemd-run --user --scope`
+/// (when `use_systemd_scope` is true), and spawns it detached from the plugin process.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_launch_plan(
     plan: &LaunchPlan,
+    policy: &LaunchPolicy,
     session_id: &str,
     app_id: &AppId,
     runtime_id: &RuntimeId,
     use_systemd_scope: bool,
+    sandbox_mode: SandboxMode,
 ) -> BridgeResult<SessionRecord> {
-    if plan.command.trim().is_empty() {
-        return Err(BridgeError::Internal {
-            message: "plugin returned a LaunchPlan with an empty command".to_owned(),
-        });
-    }
+    // Always validate runner allowlist, env vars, permissions, and mounts first.
+    validate_launch_plan(plan, policy).map_err(|violation| BridgeError::LaunchFailed {
+        app_id: app_id.clone(),
+        message: violation.to_string(),
+        stderr: None,
+    })?;
+
+    let (inner_cmd, inner_args) = match sandbox_mode {
+        SandboxMode::Required => {
+            if !bwrap_available() {
+                return Err(BridgeError::LaunchFailed {
+                    app_id: app_id.clone(),
+                    message: "bwrap is required for app sandboxing but was not found on PATH (pass --no-sandbox to opt out)".to_owned(),
+                    stderr: None,
+                });
+            }
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let args = build_app_bwrap_args(
+                Path::new(&plan.command),
+                &plan.args,
+                &plan.mounts,
+                &policy.approved_permissions,
+                home.as_deref(),
+            );
+            ("bwrap".to_owned(), args)
+        }
+        SandboxMode::IfAvailable if bwrap_available() => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let args = build_app_bwrap_args(
+                Path::new(&plan.command),
+                &plan.args,
+                &plan.mounts,
+                &policy.approved_permissions,
+                home.as_deref(),
+            );
+            ("bwrap".to_owned(), args)
+        }
+        SandboxMode::IfAvailable | SandboxMode::Disabled => {
+            (plan.command.clone(), plan.args.clone())
+        }
+    };
 
     let unit_name = unit_name_for_session(session_id);
-    let mut cmd = if use_systemd_scope && systemd_run_available() {
+    let mut cmd = if use_systemd_scope {
+        if !systemd_run_available() {
+            return Err(BridgeError::LaunchFailed {
+                app_id: app_id.clone(),
+                message: "systemd-run is required for scope isolation but was not found on PATH (pass --no-scope to opt out)".to_owned(),
+                stderr: None,
+            });
+        }
         let mut c = Command::new("systemd-run");
         c.args(build_systemd_scope_args(
             &unit_name,
-            Path::new(&plan.command),
-            &plan.args,
+            Path::new(&inner_cmd),
+            &inner_args,
         ));
         c
     } else {
-        let mut c = Command::new(&plan.command);
-        c.args(&plan.args);
+        let mut c = Command::new(&inner_cmd);
+        c.args(&inner_args);
         c
     };
 
@@ -96,8 +174,6 @@ pub fn spawn_launch_plan(
         cmd.current_dir(&plan.working_dir);
     }
 
-    // Put the app in its own process group so signals sent to the host or plugin
-    // do not propagate to the running application.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -114,8 +190,6 @@ pub fn spawn_launch_plan(
     })?;
 
     let pid = child.id();
-    // Intentionally leak the Child handle so dropping it never kills or blocks on the app;
-    // the host owns app lifetime via the session registry and PID/scope unit.
     std::mem::forget(child);
 
     Ok(SessionRecord {
@@ -129,11 +203,6 @@ pub fn spawn_launch_plan(
         ended_at: None,
         exit_code: None,
     })
-}
-
-/// Returns `true` when the given host PID is currently alive in `/proc`.
-pub fn is_pid_alive(pid: u32) -> bool {
-    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Summary of reattaching a single host-owned session to a restarted plugin.
@@ -206,5 +275,14 @@ mod tests {
         assert_eq!(args[5], "/home/user/apps/demo.exe");
         assert_eq!(args[6], "--flag");
         assert_eq!(args[7], "value with spaces");
+    }
+
+    #[test]
+    fn pid_start_time_detects_pid_reuse() {
+        let my_pid = std::process::id();
+        let actual = read_proc_start_time(my_pid).expect("own /proc/<pid>/stat must be readable");
+        assert!(is_pid_alive_verified(my_pid, Some(actual)));
+        assert!(!is_pid_alive_verified(my_pid, Some(actual.wrapping_add(1))));
+        assert!(!is_pid_alive_verified(999_999_999, None));
     }
 }

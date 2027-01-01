@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use rill_bridge_api::PluginPermission;
+use rill_bridge_proto::v1::LaunchPlanMount;
 
 /// Returns `true` when `bwrap` (bubblewrap) is installed on `PATH`.
 pub fn bwrap_available() -> bool {
@@ -91,6 +92,85 @@ pub fn build_bwrap_args(
     args.push(entrypoint.to_string_lossy().into_owned());
     args.push("--socket".to_owned());
     args.push(socket_path.to_string_lossy().into_owned());
+    args
+}
+
+/// Builds an explicit `bwrap` argument list for running an **application** inside its own
+/// sandbox derived strictly from approved permissions and validated `LaunchPlanMount` entries.
+pub fn build_app_bwrap_args(
+    command: &Path,
+    app_args: &[String],
+    mounts: &[LaunchPlanMount],
+    approved_permissions: &BTreeSet<PluginPermission>,
+    home_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--new-session".to_owned(),
+        "--unshare-pid".to_owned(),
+        "--unshare-ipc".to_owned(),
+        "--unshare-uts".to_owned(),
+    ];
+
+    if !approved_permissions.contains(&PluginPermission::Network) {
+        args.push("--unshare-net".to_owned());
+    }
+
+    for (flag, src, dst) in [
+        ("--ro-bind", "/usr", "/usr"),
+        ("--ro-bind-try", "/lib", "/lib"),
+        ("--ro-bind-try", "/lib64", "/lib64"),
+        ("--ro-bind-try", "/etc", "/etc"),
+    ] {
+        args.push(flag.to_owned());
+        args.push(src.to_owned());
+        args.push(dst.to_owned());
+    }
+
+    args.extend([
+        "--proc".to_owned(),
+        "/proc".to_owned(),
+        "--dev".to_owned(),
+        "/dev".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp".to_owned(),
+    ]);
+
+    for mount in mounts {
+        let flag = if mount.read_only {
+            "--ro-bind"
+        } else {
+            "--bind"
+        };
+        let target = if mount.target_path.is_empty() {
+            &mount.host_path
+        } else {
+            &mount.target_path
+        };
+        args.push(flag.to_owned());
+        args.push(mount.host_path.clone());
+        args.push(target.clone());
+    }
+
+    if let Some(home) = home_dir {
+        let home_str = home.to_string_lossy().into_owned();
+        if approved_permissions.contains(&PluginPermission::HomeWrite) {
+            args.extend(["--bind-try".to_owned(), home_str.clone(), home_str]);
+        } else if approved_permissions.contains(&PluginPermission::HomeRead) {
+            args.extend(["--ro-bind-try".to_owned(), home_str.clone(), home_str]);
+        }
+    }
+
+    if approved_permissions.contains(&PluginPermission::Gpu) {
+        args.extend([
+            "--dev-bind-try".to_owned(),
+            "/dev/dri".to_owned(),
+            "/dev/dri".to_owned(),
+        ]);
+    }
+
+    args.push("--".to_owned());
+    args.push(command.to_string_lossy().into_owned());
+    args.extend(app_args.iter().cloned());
     args
 }
 

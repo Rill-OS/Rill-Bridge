@@ -80,7 +80,7 @@ impl Default for BackoffPolicy {
             failure_window: Duration::from_secs(60),
             startup_timeout: Duration::from_secs(5),
             enforce_trust: true,
-            sandbox_mode: SandboxMode::IfAvailable,
+            sandbox_mode: SandboxMode::Required,
         }
     }
 }

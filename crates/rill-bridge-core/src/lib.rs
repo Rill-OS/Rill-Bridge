@@ -16,8 +16,8 @@ use rill_bridge_api::{
     validate_non_empty_path,
 };
 use rill_bridge_plugin_host::{
-    BackoffPolicy, PluginSupervisor, connect_unix_socket, reattach_active_sessions, sha256_file,
-    spawn_launch_plan,
+    BackoffPolicy, LaunchPolicy, PluginSupervisor, SandboxMode, connect_unix_socket,
+    reattach_active_sessions, sha256_file, spawn_launch_plan,
 };
 use rill_bridge_proto::v1::LaunchRequest as ProtoLaunchRequest;
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
@@ -461,13 +461,19 @@ impl BridgeService {
         app_id: &AppId,
         executable_path: &Path,
         args: &[String],
+        approved_runners: std::collections::BTreeSet<PathBuf>,
         use_systemd_scope: bool,
+        sandbox_mode: SandboxMode,
     ) -> BridgeResult<SessionRecord> {
         let manifest = PluginManifest::from_file(manifest_path)?;
         let runtime_id = manifest.id.clone();
         supervisor.register_manifest(manifest, plugin_dir)?;
 
         let approval = self.registry.get_plugin_approval(&runtime_id)?;
+        let approved_permissions = approval
+            .as_ref()
+            .map(|a| a.approved_permissions.clone())
+            .unwrap_or_default();
         let socket = supervisor
             .ensure_started(&runtime_id, approval.as_ref())
             .await?;
@@ -503,7 +509,20 @@ impl BridgeService {
             message: format!("plugin '{runtime_id}' LaunchResponse did not include a LaunchPlan"),
         })?;
 
-        let session = spawn_launch_plan(&plan, session_id, app_id, &runtime_id, use_systemd_scope)?;
+        let policy = LaunchPolicy::new(
+            approved_runners,
+            approved_permissions,
+            vec![self.paths.apps_dir.clone(), self.paths.runtimes_dir.clone()],
+        );
+        let session = spawn_launch_plan(
+            &plan,
+            &policy,
+            session_id,
+            app_id,
+            &runtime_id,
+            use_systemd_scope,
+            sandbox_mode,
+        )?;
         self.registry.upsert_session(&session)?;
         Ok(session)
     }
