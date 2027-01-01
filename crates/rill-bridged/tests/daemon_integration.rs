@@ -15,8 +15,9 @@ use rill_bridge_core::{BridgeConfig, BridgeService};
 use rill_bridge_plugin_host::{SandboxMode, read_boot_id, read_proc_start_time};
 use rill_bridge_proto::host_v1::bridge_host_client::BridgeHostClient;
 use rill_bridge_proto::host_v1::{
-    ApprovePluginRequest, Empty, ImportAppRequest, LaunchAppRequest, LifecycleEventKind,
-    RemoveAppRequest, WatchEventsRequest,
+    AppPolicyRequest, ApprovePluginRequest, Empty, ImportAppRequest, LaunchAppRequest,
+    LifecycleEventKind, ListSessionsRequest, RemoveAppRequest, UpdateAppPolicyRequest,
+    WatchEventsRequest,
 };
 use rill_bridged::{DaemonConfig, reconcile_sessions, serve_daemon};
 
@@ -312,4 +313,315 @@ fn reconcile_keeps_verified_live_session_and_marks_stale_stopped() {
     let remaining = svc.all_active_sessions().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].session_id, "live");
+}
+
+#[tokio::test]
+async fn app_policy_grpc_deny_by_default_grant_revoke_and_unsandboxed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let socket = tmp.path().join("run/bridge.sock");
+    let exe = tmp.path().join("policy-demo.exe");
+    std::fs::write(&exe, minimal_pe64()).unwrap();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let cfg = DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir: Some(data_dir),
+        plugin_dirs: vec![],
+        sandbox_mode: SandboxMode::Required,
+    };
+    let server = tokio::spawn(async move {
+        serve_daemon(cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    wait_for_socket(&socket).await;
+
+    let mut client = BridgeHostClient::new(connect_daemon(&socket).await);
+
+    // Missing app returns NotFound.
+    let err = client
+        .get_app_policy(AppPolicyRequest {
+            id: "does-not-exist".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+
+    client
+        .import(ImportAppRequest {
+            source_path: exe.to_string_lossy().into_owned(),
+            executable_rel: String::new(),
+            id: "policy-app".to_owned(),
+            name: "Policy App".to_owned(),
+            version: "1.0".to_owned(),
+            runtime_id: "wine".to_owned(),
+            copy_to_managed: true,
+            prepare_env: false,
+        })
+        .await
+        .unwrap();
+
+    // Deny-by-default.
+    let initial = client
+        .get_app_policy(AppPolicyRequest {
+            id: "policy-app".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(initial.permissions.is_empty());
+    assert!(!initial.allow_unsandboxed);
+
+    // Unknown permission rejected.
+    let bad = client
+        .update_app_policy(UpdateAppPolicyRequest {
+            id: "policy-app".to_owned(),
+            grant_permissions: vec!["root_access".to_owned()],
+            revoke_permissions: vec![],
+            allow_unsandboxed: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), Code::InvalidArgument);
+
+    // Grant permissions.
+    let granted = client
+        .update_app_policy(UpdateAppPolicyRequest {
+            id: "policy-app".to_owned(),
+            grant_permissions: vec![
+                "display_x11".to_owned(),
+                "audio".to_owned(),
+                "systemd_scope".to_owned(),
+            ],
+            revoke_permissions: vec![],
+            allow_unsandboxed: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        granted.permissions,
+        vec!["audio", "display_x11", "systemd_scope"]
+    );
+    assert!(!granted.allow_unsandboxed);
+
+    // Revoke one permission; allow_unsandboxed remains unchanged.
+    let revoked = client
+        .update_app_policy(UpdateAppPolicyRequest {
+            id: "policy-app".to_owned(),
+            grant_permissions: vec![],
+            revoke_permissions: vec!["audio".to_owned()],
+            allow_unsandboxed: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(revoked.permissions, vec!["display_x11", "systemd_scope"]);
+    assert!(!revoked.allow_unsandboxed);
+
+    // Explicitly approve trusted unsandboxed execution.
+    let allowed = client
+        .update_app_policy(UpdateAppPolicyRequest {
+            id: "policy-app".to_owned(),
+            grant_permissions: vec![],
+            revoke_permissions: vec![],
+            allow_unsandboxed: Some(true),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(allowed.allow_unsandboxed);
+    assert_eq!(allowed.permissions, vec!["display_x11", "systemd_scope"]);
+
+    // Explicitly revoke unsandboxed execution.
+    let restored = client
+        .update_app_policy(UpdateAppPolicyRequest {
+            id: "policy-app".to_owned(),
+            grant_permissions: vec![],
+            revoke_permissions: vec![],
+            allow_unsandboxed: Some(false),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!restored.allow_unsandboxed);
+
+    drop(client);
+    let _ = shutdown_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn immediate_exit_records_stopped_and_orders_launched_before_exited() {
+    let ref_bin =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/rill-plugin-reference");
+    if !ref_bin.is_file() {
+        eprintln!("skipping: build rill-plugin-reference first");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let socket = tmp.path().join("run/bridge.sock");
+    let plugins_dir = tmp.path().join("plugins");
+    let ref_dir = plugins_dir.join("reference");
+    std::fs::create_dir_all(ref_dir.join("bin")).unwrap();
+    std::fs::copy(&ref_bin, ref_dir.join("bin/rill-plugin-reference")).unwrap();
+    std::fs::write(
+        ref_dir.join("plugin.toml"),
+        r#"
+id = "reference"
+version = "0.1.0"
+display_name = "Reference Exit-Race Plugin"
+entrypoint = "bin/rill-plugin-reference"
+capabilities = ["core"]
+permissions = ["systemd_scope"]
+
+[protocol]
+min = 1
+max = 1
+"#,
+    )
+    .unwrap();
+
+    let runner = PathBuf::from("/usr/bin/true");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let cfg = DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir: Some(data_dir.clone()),
+        plugin_dirs: vec![plugins_dir],
+        sandbox_mode: SandboxMode::Disabled,
+    };
+    let server = tokio::spawn(async move {
+        serve_daemon(cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    wait_for_socket(&socket).await;
+
+    let mut client = BridgeHostClient::new(connect_daemon(&socket).await);
+    let mut ev_client = BridgeHostClient::new(connect_daemon(&socket).await);
+    let mut ev_stream = ev_client
+        .watch_events(WatchEventsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Register the app directly in SQLite (BridgeService::import only registers WineRuntime).
+    {
+        let reg =
+            rill_bridge_registry::SqliteRegistry::open(&data_dir.join("registry.db")).unwrap();
+        let now = Utc::now();
+        reg.insert(&rill_bridge_api::ApplicationRecord {
+            id: AppId::parse("true-app").unwrap(),
+            name: "Immediate Exit App".to_owned(),
+            version: Some("1.0".to_owned()),
+            executable_path: runner.clone(),
+            original_path: Some(runner.clone()),
+            managed_dir: tmp.path().to_path_buf(),
+            runtime_env_path: None,
+            architecture: rill_bridge_api::Architecture::X86_64,
+            runtime_id: RuntimeId::parse("reference").unwrap(),
+            runtime_version: Some("0.1.0".to_owned()),
+            state: rill_bridge_api::AppState::Registered,
+            created_at: now,
+            updated_at: now,
+            last_launched_at: None,
+            metadata: Default::default(),
+        })
+        .unwrap();
+    }
+
+    client
+        .approve_plugin(ApprovePluginRequest {
+            plugin_id: "reference".to_owned(),
+            approved_runners: vec![runner.to_string_lossy().into_owned()],
+        })
+        .await
+        .unwrap();
+
+    // Grant permissions + unsandboxed explicitly via the new gRPC API.
+    client
+        .update_app_policy(UpdateAppPolicyRequest {
+            id: "true-app".to_owned(),
+            grant_permissions: vec!["systemd_scope".to_owned()],
+            revoke_permissions: vec![],
+            allow_unsandboxed: Some(true),
+        })
+        .await
+        .unwrap();
+
+    // Run 10 immediate-exit launches back to back.
+    for i in 0..10 {
+        client
+            .launch(LaunchAppRequest {
+                id: "true-app".to_owned(),
+                session_id: format!("fast-exit-{i}"),
+                args: vec![],
+                env: Default::default(),
+                disable_mono_gecko: false,
+                no_scope: true,
+                no_sandbox: true,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Wait briefly for reaper callbacks to settle, then verify no session is stuck Running.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let active_json = client
+        .list_sessions(ListSessionsRequest {
+            runtime_id: "reference".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .json;
+    let active: Vec<SessionRecord> = serde_json::from_str(&active_json).unwrap();
+    assert!(
+        active.is_empty(),
+        "expected no stuck Running sessions after immediate exits, found: {active:?}"
+    );
+
+    // Collect lifecycle events and assert AppLaunched strictly precedes AppExited for every session.
+    let mut launched_seen = std::collections::HashSet::new();
+    let mut exited_seen = std::collections::HashSet::new();
+    while exited_seen.len() < 10 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_stream.next())
+            .await
+            .expect("timed out waiting for lifecycle events")
+            .unwrap()
+            .unwrap();
+        if ev.kind == LifecycleEventKind::AppLaunched as i32 {
+            launched_seen.insert(ev.session_id);
+        } else if ev.kind == LifecycleEventKind::AppExited as i32 {
+            assert!(
+                launched_seen.contains(&ev.session_id),
+                "AppExited emitted before AppLaunched for session '{}'",
+                ev.session_id
+            );
+            exited_seen.insert(ev.session_id);
+        }
+    }
+    assert_eq!(launched_seen.len(), 10);
+    assert_eq!(exited_seen.len(), 10);
+
+    // Plugin should still be Ready (reused across all 10 launches).
+    let plugins = client
+        .list_plugins(Empty {})
+        .await
+        .unwrap()
+        .into_inner()
+        .plugins;
+    assert_eq!(plugins[0].supervisor_state, "Ready");
+
+    drop(ev_stream);
+    drop(ev_client);
+    drop(client);
+    let _ = shutdown_tx.send(());
+    server.await.unwrap().unwrap();
 }

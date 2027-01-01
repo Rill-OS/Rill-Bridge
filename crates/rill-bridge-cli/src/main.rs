@@ -162,6 +162,12 @@ enum Commands {
         action: PluginCommands,
     },
 
+    /// View or modify per-application permission and sandbox policies via rill-bridged
+    Permissions {
+        #[command(subcommand)]
+        action: PermissionCommands,
+    },
+
     /// List active host-tracked sessions (optionally filtered by runtime)
     Sessions {
         /// Optional runtime plugin identifier (e.g. reference, wine)
@@ -243,6 +249,49 @@ enum PluginCommands {
         /// Opt out of bubblewrap sandbox wrapping
         #[arg(long)]
         no_sandbox: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PermissionCommands {
+    /// View the persisted policy for an application (deny-by-default if unset)
+    Get {
+        /// Registered application identifier
+        id: String,
+    },
+
+    /// Grant one or more permissions to an application
+    Grant {
+        /// Registered application identifier
+        id: String,
+
+        /// Permission(s) to grant (network, gpu, audio, home_read, home_write, display_x11, display_wayland, usb, systemd_scope)
+        #[arg(required = true)]
+        permissions: Vec<String>,
+    },
+
+    /// Revoke one or more permissions from an application
+    Revoke {
+        /// Registered application identifier
+        id: String,
+
+        /// Permission(s) to revoke
+        #[arg(required = true)]
+        permissions: Vec<String>,
+    },
+
+    /// Explicitly approve or revoke trusted unsandboxed execution for an application
+    Unsandboxed {
+        /// Registered application identifier
+        id: String,
+
+        /// Approve trusted unsandboxed execution
+        #[arg(long, conflicts_with = "revoke")]
+        allow: bool,
+
+        /// Revoke trusted unsandboxed execution (restore mandatory sandboxing)
+        #[arg(long, conflicts_with = "allow")]
+        revoke: bool,
     },
 }
 
@@ -916,6 +965,106 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                         "{}  runtime={}  app={}  pid={:?}  state={:?}  unit={}",
                         s.session_id, s.runtime_id, s.app_id, s.pid, s.state, s.unit_name
                     );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Permissions { action } => {
+            let sock = resolve_daemon_socket(cli.socket.as_deref());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| BridgeError::Internal {
+                    message: format!("failed to start Tokio runtime: {e}"),
+                })?;
+            let resp = rt.block_on(async {
+                let ch = connect_daemon_socket(&sock).await?;
+                let mut client =
+                    rill_bridge_proto::host_v1::bridge_host_client::BridgeHostClient::new(ch);
+                let out = match action {
+                    PermissionCommands::Get { id } => client
+                        .get_app_policy(rill_bridge_proto::host_v1::AppPolicyRequest {
+                            id: id.clone(),
+                        })
+                        .await
+                        .map_err(|s| BridgeError::Internal {
+                            message: format!("GetAppPolicy RPC failed: {s}"),
+                        })?
+                        .into_inner(),
+                    PermissionCommands::Grant { id, permissions } => {
+                        for p in permissions {
+                            p.parse::<rill_bridge_api::PluginPermission>()
+                                .map_err(|msg| BridgeError::Internal { message: msg })?;
+                        }
+                        client
+                            .update_app_policy(rill_bridge_proto::host_v1::UpdateAppPolicyRequest {
+                                id: id.clone(),
+                                grant_permissions: permissions.clone(),
+                                revoke_permissions: Vec::new(),
+                                allow_unsandboxed: None,
+                            })
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("UpdateAppPolicy RPC failed: {s}"),
+                            })?
+                            .into_inner()
+                    }
+                    PermissionCommands::Revoke { id, permissions } => {
+                        for p in permissions {
+                            p.parse::<rill_bridge_api::PluginPermission>()
+                                .map_err(|msg| BridgeError::Internal { message: msg })?;
+                        }
+                        client
+                            .update_app_policy(rill_bridge_proto::host_v1::UpdateAppPolicyRequest {
+                                id: id.clone(),
+                                grant_permissions: Vec::new(),
+                                revoke_permissions: permissions.clone(),
+                                allow_unsandboxed: None,
+                            })
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("UpdateAppPolicy RPC failed: {s}"),
+                            })?
+                            .into_inner()
+                    }
+                    PermissionCommands::Unsandboxed { id, allow, revoke } => {
+                        if !*allow && !*revoke {
+                            return Err(BridgeError::Internal {
+                                message: "specify either --allow or --revoke".to_owned(),
+                            });
+                        }
+                        client
+                            .update_app_policy(rill_bridge_proto::host_v1::UpdateAppPolicyRequest {
+                                id: id.clone(),
+                                grant_permissions: Vec::new(),
+                                revoke_permissions: Vec::new(),
+                                allow_unsandboxed: Some(*allow),
+                            })
+                            .await
+                            .map_err(|s| BridgeError::Internal {
+                                message: format!("UpdateAppPolicy RPC failed: {s}"),
+                            })?
+                            .into_inner()
+                    }
+                };
+                Ok::<_, BridgeError>(out)
+            })?;
+            if cli.json {
+                println!("{}", resp.json);
+            } else {
+                println!("Application: {}", resp.app_id);
+                if resp.permissions.is_empty() {
+                    println!("Permissions: (none — deny by default)");
+                } else {
+                    println!("Permissions: {}", resp.permissions.join(", "));
+                }
+                println!(
+                    "Allow unsandboxed: {}",
+                    if resp.allow_unsandboxed { "yes" } else { "no" }
+                );
+                if !resp.updated_at.is_empty() {
+                    println!("Updated: {}", resp.updated_at);
                 }
             }
             Ok(ExitCode::SUCCESS)

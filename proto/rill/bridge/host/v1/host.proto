@@ -138,6 +138,25 @@ message ApprovePluginResponse {
   string json = 1;
 }
 
+message AppPolicyRequest {
+  string id = 1;
+}
+
+message UpdateAppPolicyRequest {
+  string id = 1;
+  repeated string grant_permissions = 2;
+  repeated string revoke_permissions = 3;
+  optional bool allow_unsandboxed = 4;
+}
+
+message AppPolicyResponse {
+  string app_id = 1;
+  repeated string permissions = 2;
+  bool allow_unsandboxed = 3;
+  string updated_at = 4;
+  string json = 5;
+}
+
 message WatchEventsRequest {}
 
 service BridgeHost {
@@ -147,6 +166,8 @@ service BridgeHost {
   rpc Import(ImportAppRequest) returns (AppResponse);
   rpc ListApps(Empty) returns (ListAppsResponse);
   rpc GetApp(GetAppRequest) returns (AppResponse);
+  rpc GetAppPolicy(AppPolicyRequest) returns (AppPolicyResponse);
+  rpc UpdateAppPolicy(UpdateAppPolicyRequest) returns (AppPolicyResponse);
   rpc Launch(LaunchAppRequest) returns (SessionResponse);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   rpc StopSession(StopSessionRequest) returns (StopSessionResponse);

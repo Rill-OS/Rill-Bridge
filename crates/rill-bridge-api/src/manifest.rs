@@ -123,6 +123,27 @@ impl fmt::Display for PluginPermission {
     }
 }
 
+impl std::str::FromStr for PluginPermission {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "network" => Ok(Self::Network),
+            "gpu" => Ok(Self::Gpu),
+            "audio" => Ok(Self::Audio),
+            "home_read" => Ok(Self::HomeRead),
+            "home_write" => Ok(Self::HomeWrite),
+            "display_x11" => Ok(Self::DisplayX11),
+            "display_wayland" => Ok(Self::DisplayWayland),
+            "usb" => Ok(Self::Usb),
+            "systemd_scope" => Ok(Self::SystemdScope),
+            other => Err(format!(
+                "unknown permission '{other}' (expected one of: network, gpu, audio, home_read, home_write, display_x11, display_wayland, usb, systemd_scope)"
+            )),
+        }
+    }
+}
+
 /// Optional integrity and signature metadata carried in `plugin.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginIntegrity {

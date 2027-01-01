@@ -22,7 +22,9 @@ use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
-use rill_bridge_api::{AppId, ImportRequest, RemoveOptions, RuntimeId, SessionState};
+use rill_bridge_api::{
+    AppId, ImportRequest, PluginPermission, RemoveOptions, RuntimeId, SessionState,
+};
 use rill_bridge_core::{BridgeConfig, BridgeService};
 use rill_bridge_plugin_host::{
     BackoffPolicy, DiscoveredPlugin, JobManager, PluginSupervisor, SandboxMode,
@@ -30,12 +32,14 @@ use rill_bridge_plugin_host::{
 };
 use rill_bridge_proto::host_v1::bridge_host_server::{BridgeHost, BridgeHostServer};
 use rill_bridge_proto::host_v1::{
-    AppResponse, ApprovePluginRequest, ApprovePluginResponse, DiscoveredPluginInfo, DoctorResponse,
-    Empty, GetAppRequest, ImportAppRequest, InspectAppRequest, InspectAppResponse,
-    LaunchAppRequest, LifecycleEvent, LifecycleEventKind, ListAppsResponse, ListPluginsResponse,
-    ListSessionsRequest, ListSessionsResponse, RemoveAppRequest, RemoveAppResponse,
-    RuntimesResponse, SessionResponse, StopSessionRequest, StopSessionResponse, WatchEventsRequest,
+    AppPolicyRequest, AppPolicyResponse, AppResponse, ApprovePluginRequest, ApprovePluginResponse,
+    DiscoveredPluginInfo, DoctorResponse, Empty, GetAppRequest, ImportAppRequest,
+    InspectAppRequest, InspectAppResponse, LaunchAppRequest, LifecycleEvent, LifecycleEventKind,
+    ListAppsResponse, ListPluginsResponse, ListSessionsRequest, ListSessionsResponse,
+    RemoveAppRequest, RemoveAppResponse, RuntimesResponse, SessionResponse, StopSessionRequest,
+    StopSessionResponse, UpdateAppPolicyRequest, WatchEventsRequest,
 };
+use rill_bridge_registry::AppPolicy;
 
 /// Resolves the default host daemon socket path under `$XDG_RUNTIME_DIR/rill-bridge/bridge.sock`.
 pub fn default_daemon_socket_path() -> PathBuf {
@@ -241,6 +245,43 @@ fn to_json<T: serde::Serialize>(val: &T) -> Result<String, Status> {
         .map_err(|e| Status::internal(format!("JSON serialization failed: {e}")))
 }
 
+#[allow(clippy::result_large_err)]
+fn app_policy_to_response(
+    app_id: &AppId,
+    policy: Option<AppPolicy>,
+) -> Result<AppPolicyResponse, Status> {
+    let permissions: Vec<String> = policy
+        .as_ref()
+        .map(|p| p.permissions.iter().map(|perm| perm.to_string()).collect())
+        .unwrap_or_default();
+    let allow_unsandboxed = policy.as_ref().is_some_and(|p| p.allow_unsandboxed);
+    let updated_at = policy
+        .as_ref()
+        .map(|p| p.updated_at.to_rfc3339())
+        .unwrap_or_default();
+    let json_val = serde_json::json!({
+        "app_id": app_id.as_str(),
+        "permissions": permissions,
+        "allow_unsandboxed": allow_unsandboxed,
+        "updated_at": if updated_at.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(updated_at.clone()) },
+    });
+    Ok(AppPolicyResponse {
+        app_id: app_id.as_str().to_owned(),
+        permissions,
+        allow_unsandboxed,
+        updated_at,
+        json: to_json(&json_val)?,
+    })
+}
+
+/// Synchronizes natural-exit callbacks with initial session persistence so
+/// immediately exiting applications cannot race ahead of `record_session` or
+/// emit `AppExited` before `AppLaunched`.
+enum LaunchExitState {
+    Pending { early_exit: Option<Option<i32>> },
+    Recorded,
+}
+
 #[tonic::async_trait]
 impl BridgeHost for BridgeDaemon {
     type WatchEventsStream = Pin<Box<dyn Stream<Item = Result<LifecycleEvent, Status>> + Send>>;
@@ -364,6 +405,84 @@ impl BridgeHost for BridgeDaemon {
         Ok(Response::new(AppResponse {
             json: to_json(&app)?,
         }))
+    }
+
+    async fn get_app_policy(
+        &self,
+        req: Request<AppPolicyRequest>,
+    ) -> Result<Response<AppPolicyResponse>, Status> {
+        let app_id = AppId::parse(req.into_inner().id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let policy = {
+            let svc = self.inner.service.lock().expect("service mutex poisoned");
+            // Ensure the application exists.
+            let _ = svc
+                .info(&app_id)
+                .map_err(|e| Status::not_found(e.to_string()))?;
+            svc.app_policy(&app_id)
+                .map_err(|e| Status::internal(e.to_string()))?
+        };
+        Ok(Response::new(app_policy_to_response(&app_id, policy)?))
+    }
+
+    async fn update_app_policy(
+        &self,
+        req: Request<UpdateAppPolicyRequest>,
+    ) -> Result<Response<AppPolicyResponse>, Status> {
+        let r = req.into_inner();
+        let app_id = AppId::parse(&r.id).map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let mut to_grant = Vec::with_capacity(r.grant_permissions.len());
+        for raw in &r.grant_permissions {
+            to_grant.push(
+                raw.parse::<PluginPermission>()
+                    .map_err(Status::invalid_argument)?,
+            );
+        }
+        let mut to_revoke = Vec::with_capacity(r.revoke_permissions.len());
+        for raw in &r.revoke_permissions {
+            to_revoke.push(
+                raw.parse::<PluginPermission>()
+                    .map_err(Status::invalid_argument)?,
+            );
+        }
+
+        let updated = {
+            let svc = self.inner.service.lock().expect("service mutex poisoned");
+            let _ = svc
+                .info(&app_id)
+                .map_err(|e| Status::not_found(e.to_string()))?;
+            let existing = svc
+                .app_policy(&app_id)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let mut perms = existing
+                .as_ref()
+                .map(|p| p.permissions.clone())
+                .unwrap_or_default();
+            for p in to_grant {
+                perms.insert(p);
+            }
+            for p in to_revoke {
+                perms.remove(&p);
+            }
+            let allow_unsandboxed = r
+                .allow_unsandboxed
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|p| p.allow_unsandboxed));
+            let policy = AppPolicy {
+                app_id: app_id.clone(),
+                permissions: perms,
+                allow_unsandboxed,
+                updated_at: Utc::now(),
+            };
+            svc.set_app_policy(&policy)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            policy
+        };
+
+        Ok(Response::new(app_policy_to_response(
+            &app_id,
+            Some(updated),
+        )?))
     }
 
     async fn launch(
@@ -586,26 +705,40 @@ impl BridgeHost for BridgeDaemon {
         let sid_for_exit = session_id.clone();
         let app_for_exit = app_id.as_str().to_owned();
         let rt_for_exit = app.runtime_id.as_str().to_owned();
+        let exit_state = Arc::new(Mutex::new(LaunchExitState::Pending { early_exit: None }));
+        let exit_state_for_cb = exit_state.clone();
         let on_exit: rill_bridge_plugin_host::ExitCallback = Box::new(move |exit_code| {
-            let _ = inner_for_exit
-                .service
-                .lock()
-                .expect("service mutex poisoned")
-                .update_session_state(
+            let should_finalize = {
+                let mut st = exit_state_for_cb.lock().expect("exit_state mutex poisoned");
+                match &mut *st {
+                    LaunchExitState::Pending { early_exit } => {
+                        *early_exit = Some(exit_code);
+                        false
+                    }
+                    LaunchExitState::Recorded => true,
+                }
+            };
+            if should_finalize {
+                let _ = inner_for_exit
+                    .service
+                    .lock()
+                    .expect("service mutex poisoned")
+                    .update_session_state(
+                        &sid_for_exit,
+                        SessionState::Stopped,
+                        Some(Utc::now()),
+                        exit_code,
+                    );
+                inner_for_exit.emit(
+                    LifecycleEventKind::AppExited,
+                    &app_for_exit,
+                    &rt_for_exit,
                     &sid_for_exit,
-                    SessionState::Stopped,
-                    Some(Utc::now()),
-                    exit_code,
+                    format!("natural exit (code={exit_code:?})"),
                 );
-            inner_for_exit.emit(
-                LifecycleEventKind::AppExited,
-                &app_for_exit,
-                &rt_for_exit,
-                &sid_for_exit,
-                format!("natural exit (code={exit_code:?})"),
-            );
+            }
         });
-        let session = tokio::task::spawn_blocking(move || {
+        let mut session = tokio::task::spawn_blocking(move || {
             rill_bridge_plugin_host::spawn_launch_plan_with_exit(
                 &plan,
                 &policy,
@@ -624,19 +757,40 @@ impl BridgeHost for BridgeDaemon {
         .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
         {
-            let svc = self.inner.service.lock().expect("service mutex poisoned");
-            svc.record_session(&session)
-                .map_err(|e| Status::internal(e.to_string()))?;
-            let _ = svc.mark_app_ready(&app_id, &host_prefix_dir);
+            let mut st = exit_state.lock().expect("exit_state mutex poisoned");
+            let early_exit = match *st {
+                LaunchExitState::Pending { early_exit } => early_exit,
+                LaunchExitState::Recorded => None,
+            };
+            if let Some(code) = early_exit {
+                session.state = SessionState::Stopped;
+                session.ended_at = Some(Utc::now());
+                session.exit_code = code;
+            }
+            {
+                let svc = self.inner.service.lock().expect("service mutex poisoned");
+                svc.record_session(&session)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                let _ = svc.mark_app_ready(&app_id, &host_prefix_dir);
+            }
+            self.inner.emit(
+                LifecycleEventKind::AppLaunched,
+                app_id.as_str(),
+                app.runtime_id.as_str(),
+                &session.session_id,
+                format!("launched '{}' (pid {:?})", app_id, session.pid),
+            );
+            if let Some(code) = early_exit {
+                self.inner.emit(
+                    LifecycleEventKind::AppExited,
+                    app_id.as_str(),
+                    app.runtime_id.as_str(),
+                    &session.session_id,
+                    format!("natural exit (code={code:?})"),
+                );
+            }
+            *st = LaunchExitState::Recorded;
         }
-
-        self.inner.emit(
-            LifecycleEventKind::AppLaunched,
-            app_id.as_str(),
-            app.runtime_id.as_str(),
-            &session.session_id,
-            format!("launched '{}' (pid {:?})", app_id, session.pid),
-        );
 
         Ok(Response::new(SessionResponse {
             json: to_json(&session)?,
