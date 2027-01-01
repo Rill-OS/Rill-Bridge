@@ -109,7 +109,16 @@ pub fn build_app_bwrap_args(
         "--unshare-pid".to_owned(),
         "--unshare-ipc".to_owned(),
         "--unshare-uts".to_owned(),
+        // Strip systemd session bus inside the app sandbox (systemd-run outside bwrap still sees it).
+        "--unsetenv".to_owned(),
+        "DBUS_SESSION_BUS_ADDRESS".to_owned(),
     ];
+
+    if !approved_permissions.contains(&PluginPermission::Audio)
+        && !approved_permissions.contains(&PluginPermission::DisplayWayland)
+    {
+        args.extend(["--unsetenv".to_owned(), "XDG_RUNTIME_DIR".to_owned()]);
+    }
 
     if !approved_permissions.contains(&PluginPermission::Network) {
         args.push("--unshare-net".to_owned());

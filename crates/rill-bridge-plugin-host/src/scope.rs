@@ -1,14 +1,15 @@
 //! Decoupled application lifetime helpers (`systemd-run --user --scope`, `bwrap` app
-//! sandboxing, PID start-time verification, and reattach).
+//! sandboxing, per-session stderr logging, PID start-time verification, and reattach).
 
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rill_bridge_api::{AppId, BridgeError, BridgeResult, RuntimeId, SessionRecord, SessionState};
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
-use rill_bridge_proto::v1::{LaunchPlan, ReattachRequest};
+use rill_bridge_proto::v1::{LaunchPlan, LaunchPlanMount, ReattachRequest};
 
 use crate::launch_plan::{LaunchPolicy, validate_launch_plan};
 use crate::sandbox::{build_app_bwrap_args, bwrap_available};
@@ -63,10 +64,8 @@ pub fn read_proc_start_time(pid: u32) -> Option<u64> {
         return None;
     }
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Process comm name is enclosed in parentheses and may itself contain spaces or ')'.
     let rparen = stat.rfind(')')?;
     let after_comm = stat.get(rparen + 2..)?;
-    // Field 3 (state) is index 0 after ') ', so field 22 (starttime) is index 19.
     let start_str = after_comm.split_whitespace().nth(19)?;
     start_str.parse::<u64>().ok()
 }
@@ -88,25 +87,36 @@ pub fn is_pid_alive(pid: u32) -> bool {
     read_proc_start_time(pid).is_some()
 }
 
-/// Validates a plugin-provided [`LaunchPlan`] against `policy`, wraps the application in
-/// its own `bwrap` sandbox (according to `sandbox_mode`) and `systemd-run --user --scope`
-/// (when `use_systemd_scope` is true), and spawns it detached from the plugin process.
+/// Validates a plugin-provided [`LaunchPlan`] against `policy` (managed roots only!),
+/// appends host-controlled mounts afterwards (`host_mounts`), wraps the app in `bwrap`
+/// and `systemd-run --user --scope` according to settings, logs stderr to a per-session
+/// file, and verifies the process did not immediately exit before reporting `Running`.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_launch_plan(
     plan: &LaunchPlan,
     policy: &LaunchPolicy,
+    host_mounts: &[LaunchPlanMount],
+    log_path: Option<&Path>,
     session_id: &str,
     app_id: &AppId,
     runtime_id: &RuntimeId,
     use_systemd_scope: bool,
     sandbox_mode: SandboxMode,
 ) -> BridgeResult<SessionRecord> {
-    // Always validate runner allowlist, env vars, permissions, and mounts first.
+    // Validate ONLY plugin-supplied mounts/env/command/permissions against managed roots.
     validate_launch_plan(plan, policy).map_err(|violation| BridgeError::LaunchFailed {
         app_id: app_id.clone(),
         message: violation.to_string(),
         stderr: None,
     })?;
+
+    // Combine validated plugin mounts with host-owned mounts (e.g. read-only .exe & prefix).
+    let mut effective_mounts = plan.mounts.clone();
+    for hm in host_mounts {
+        if !effective_mounts.iter().any(|m| m.host_path == hm.host_path) {
+            effective_mounts.push(hm.clone());
+        }
+    }
 
     let (inner_cmd, inner_args) = match sandbox_mode {
         SandboxMode::Required => {
@@ -117,22 +127,22 @@ pub fn spawn_launch_plan(
                     stderr: None,
                 });
             }
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
             let args = build_app_bwrap_args(
                 Path::new(&plan.command),
                 &plan.args,
-                &plan.mounts,
+                &effective_mounts,
                 &policy.approved_permissions,
                 home.as_deref(),
             );
             ("bwrap".to_owned(), args)
         }
         SandboxMode::IfAvailable if bwrap_available() => {
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
             let args = build_app_bwrap_args(
                 Path::new(&plan.command),
                 &plan.args,
-                &plan.mounts,
+                &effective_mounts,
                 &policy.approved_permissions,
                 home.as_deref(),
             );
@@ -165,14 +175,22 @@ pub fn spawn_launch_plan(
         c
     };
 
-    // Scrub the inherited host environment so secrets/API keys never leak into apps.
-    // Pass only a minimal safe baseline plus permission-gated display/audio variables.
+    // Scrub inherited host env so secrets/API keys never leak into apps.
     cmd.env_clear();
     for key in [
         "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME",
     ] {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
+        }
+    }
+    // systemd-run --user needs the user session bus; bwrap strips DBUS_SESSION_BUS_ADDRESS
+    // (and XDG_RUNTIME_DIR unless Audio/Wayland is approved) before executing the app.
+    if use_systemd_scope {
+        for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
         }
     }
     if policy
@@ -212,8 +230,28 @@ pub fn spawn_launch_plan(
 
     cmd.envs(&plan.env)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null());
+
+    // Capture stderr to a per-session log file so early crashes are visible and diagnosable.
+    let owned_log_path = log_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("rill-session-{session_id}.log")));
+    if let Some(parent) = owned_log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&owned_log_path)
+    {
+        Ok(file) => {
+            cmd.stderr(Stdio::from(file));
+        }
+        Err(_) => {
+            cmd.stderr(Stdio::null());
+        }
+    }
 
     if !plan.working_dir.trim().is_empty() {
         cmd.current_dir(&plan.working_dir);
@@ -225,7 +263,7 @@ pub fn spawn_launch_plan(
         cmd.process_group(0);
     }
 
-    let child = cmd.spawn().map_err(|e| BridgeError::LaunchFailed {
+    let mut child = cmd.spawn().map_err(|e| BridgeError::LaunchFailed {
         app_id: app_id.clone(),
         message: format!(
             "failed to spawn app from LaunchPlan '{}': {e}",
@@ -233,6 +271,29 @@ pub fn spawn_launch_plan(
         ),
         stderr: None,
     })?;
+
+    // Check briefly that the process didn't immediately crash (e.g. missing bwrap mount or scope error).
+    let probe_start = Instant::now();
+    while probe_start.elapsed() < Duration::from_millis(120) {
+        if let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                let stderr = fs::read_to_string(&owned_log_path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                return Err(BridgeError::LaunchFailed {
+                    app_id: app_id.clone(),
+                    message: format!(
+                        "process exited immediately with status {status} (log: {})",
+                        owned_log_path.display()
+                    ),
+                    stderr,
+                });
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 
     let pid = child.id();
     std::mem::forget(child);
@@ -302,6 +363,8 @@ pub async fn reattach_active_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rill_bridge_api::PluginPermission;
+    use std::collections::BTreeSet;
 
     #[test]
     fn builds_safe_scope_unit_and_args() {
@@ -329,5 +392,37 @@ mod tests {
         assert!(is_pid_alive_verified(my_pid, Some(actual)));
         assert!(!is_pid_alive_verified(my_pid, Some(actual.wrapping_add(1))));
         assert!(!is_pid_alive_verified(999_999_999, None));
+    }
+
+    #[test]
+    fn immediate_failure_returns_error_with_stderr_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("fail.log");
+        let plan = LaunchPlan {
+            command: "/usr/bin/false".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+            working_dir: String::new(),
+            mounts: Vec::new(),
+            requested_permissions: Vec::new(),
+        };
+        let policy = LaunchPolicy::new(
+            BTreeSet::from([PathBuf::from("/usr/bin/false")]),
+            BTreeSet::<PluginPermission>::new(),
+            vec![tmp.path().to_path_buf()],
+        );
+        let err = spawn_launch_plan(
+            &plan,
+            &policy,
+            &[],
+            Some(&log_path),
+            "fail-sess",
+            &AppId::parse("fail-app").unwrap(),
+            &RuntimeId::parse("reference").unwrap(),
+            false,
+            SandboxMode::Disabled,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BridgeError::LaunchFailed { .. }));
     }
 }
