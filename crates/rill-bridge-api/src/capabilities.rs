@@ -33,6 +33,15 @@ pub struct SessionRecord {
     pub runtime_id: RuntimeId,
     pub unit_name: String,
     pub pid: Option<u32>,
+    /// Linux kernel process start time (`/proc/<pid>/stat` field 22) for PID reuse detection.
+    #[serde(default)]
+    pub process_start_time: Option<u64>,
+    /// Kernel boot identity (`/proc/sys/kernel/random/boot_id`) when the session was started.
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// systemd transient scope `InvocationID` when launched via `systemd-run --user --scope`.
+    #[serde(default)]
+    pub scope_invocation_id: Option<String>,
     pub state: SessionState,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,

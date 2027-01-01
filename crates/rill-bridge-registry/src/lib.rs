@@ -320,15 +320,22 @@ ORDER BY id ASC
     /// Inserts or updates a session record tracked independently of plugin crashes.
     pub fn upsert_session(&self, session: &SessionRecord) -> BridgeResult<()> {
         let state_str = session_state_to_str(session.state);
+        let start_time = session
+            .process_start_time
+            .and_then(|v| i64::try_from(v).ok());
         self.conn
             .execute(
                 r#"
 INSERT INTO sessions (
-    session_id, app_id, runtime_id, unit_name, pid, state, started_at, ended_at, exit_code
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    session_id, app_id, runtime_id, unit_name, pid, process_start_time, boot_id,
+    scope_invocation_id, state, started_at, ended_at, exit_code
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
 ON CONFLICT(session_id) DO UPDATE SET
     unit_name = excluded.unit_name,
     pid = excluded.pid,
+    process_start_time = excluded.process_start_time,
+    boot_id = excluded.boot_id,
+    scope_invocation_id = excluded.scope_invocation_id,
     state = excluded.state,
     ended_at = excluded.ended_at,
     exit_code = excluded.exit_code
@@ -339,6 +346,9 @@ ON CONFLICT(session_id) DO UPDATE SET
                     session.runtime_id.as_str(),
                     session.unit_name,
                     session.pid.map(i64::from),
+                    start_time,
+                    session.boot_id,
+                    session.scope_invocation_id,
                     state_str,
                     session.started_at.to_rfc3339(),
                     session.ended_at.map(|dt| dt.to_rfc3339()),
@@ -357,7 +367,8 @@ ON CONFLICT(session_id) DO UPDATE SET
             .conn
             .query_row(
                 r#"
-SELECT session_id, app_id, runtime_id, unit_name, pid, state, started_at, ended_at, exit_code
+SELECT session_id, app_id, runtime_id, unit_name, pid, process_start_time, boot_id,
+       scope_invocation_id, state, started_at, ended_at, exit_code
 FROM sessions
 WHERE session_id = ?1
 "#,
@@ -376,6 +387,39 @@ WHERE session_id = ?1
         }
     }
 
+    /// Lists active sessions (`starting`, `running`, `detached`) across all runtimes.
+    pub fn list_all_active_sessions(&self) -> BridgeResult<Vec<SessionRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+SELECT session_id, app_id, runtime_id, unit_name, pid, process_start_time, boot_id,
+       scope_invocation_id, state, started_at, ended_at, exit_code
+FROM sessions
+WHERE state IN ('starting', 'running', 'detached')
+ORDER BY started_at ASC
+"#,
+            )
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to prepare all active sessions query: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([], row_to_session)
+            .map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to list all active sessions: {e}"),
+            })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let parsed = row.map_err(|e| BridgeError::RegistryError {
+                message: format!("failed to read session row: {e}"),
+            })?;
+            out.push(parsed?);
+        }
+        Ok(out)
+    }
+
     /// Lists active sessions (`starting`, `running`, `detached`) for a runtime so a
     /// restarted plugin can reattach to them.
     pub fn list_active_sessions_for_runtime(
@@ -386,7 +430,8 @@ WHERE session_id = ?1
             .conn
             .prepare(
                 r#"
-SELECT session_id, app_id, runtime_id, unit_name, pid, state, started_at, ended_at, exit_code
+SELECT session_id, app_id, runtime_id, unit_name, pid, process_start_time, boot_id,
+       scope_invocation_id, state, started_at, ended_at, exit_code
 FROM sessions
 WHERE runtime_id = ?1 AND state IN ('starting', 'running', 'detached')
 ORDER BY started_at ASC
@@ -634,10 +679,13 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<BridgeResult<SessionRecord>
     let runtime_id_str: String = row.get(2)?;
     let unit_name: String = row.get(3)?;
     let pid: Option<i64> = row.get(4)?;
-    let state_str: String = row.get(5)?;
-    let started_at_str: String = row.get(6)?;
-    let ended_at_str: Option<String> = row.get(7)?;
-    let exit_code: Option<i32> = row.get(8)?;
+    let process_start_time: Option<i64> = row.get(5)?;
+    let boot_id: Option<String> = row.get(6)?;
+    let scope_invocation_id: Option<String> = row.get(7)?;
+    let state_str: String = row.get(8)?;
+    let started_at_str: String = row.get(9)?;
+    let ended_at_str: Option<String> = row.get(10)?;
+    let exit_code: Option<i32> = row.get(11)?;
 
     let parsed = (|| -> BridgeResult<SessionRecord> {
         Ok(SessionRecord {
@@ -646,6 +694,9 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<BridgeResult<SessionRecord>
             runtime_id: RuntimeId::parse(runtime_id_str)?,
             unit_name,
             pid: pid.and_then(|p| u32::try_from(p).ok()),
+            process_start_time: process_start_time.and_then(|t| u64::try_from(t).ok()),
+            boot_id,
+            scope_invocation_id,
             state: parse_session_state(&state_str)?,
             started_at: parse_dt(&started_at_str, "started_at")?,
             ended_at: ended_at_str
@@ -747,7 +798,7 @@ mod tests {
         assert_eq!(reg.list().unwrap().len(), 1);
         let check = reg.health_check();
         assert_eq!(check.status, rill_bridge_api::CheckStatus::Pass);
-        assert!(check.message.contains("schema v2"));
+        assert!(check.message.contains("schema v3"));
     }
 
     #[test]
@@ -762,6 +813,9 @@ mod tests {
             runtime_id: rt.clone(),
             unit_name: "rill-app-sess-1.scope".to_owned(),
             pid: Some(4242),
+            process_start_time: Some(123456),
+            boot_id: Some("boot-uuid-test".to_owned()),
+            scope_invocation_id: Some("inv-uuid-test".to_owned()),
             state: SessionState::Running,
             started_at: now,
             ended_at: None,
@@ -769,6 +823,13 @@ mod tests {
         };
         reg.upsert_session(&s1).unwrap();
         assert_eq!(reg.list_active_sessions_for_runtime(&rt).unwrap().len(), 1);
+        let loaded_s = reg.get_session("sess-1").unwrap().unwrap();
+        assert_eq!(loaded_s.process_start_time, Some(123456));
+        assert_eq!(loaded_s.boot_id.as_deref(), Some("boot-uuid-test"));
+        assert_eq!(
+            loaded_s.scope_invocation_id.as_deref(),
+            Some("inv-uuid-test")
+        );
 
         reg.update_session_state("sess-1", SessionState::Stopped, Some(now), Some(0))
             .unwrap();

@@ -6,7 +6,8 @@ use tokio::sync::oneshot;
 use rill_bridge_api::{AppId, RuntimeId, SessionRecord, SessionState};
 use rill_bridge_conformance::reference::serve_unix_socket;
 use rill_bridge_plugin_host::{
-    connect_unix_socket, reattach_active_sessions, unit_name_for_session,
+    connect_unix_socket, read_boot_id, read_proc_start_time, reattach_active_sessions,
+    unit_name_for_session,
 };
 use rill_bridge_proto::v1::ListSessionsRequest;
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
@@ -16,12 +17,16 @@ use rill_bridge_registry::SqliteRegistry;
 async fn restarted_plugin_reattaches_host_tracked_sessions_from_sqlite() {
     let registry = SqliteRegistry::open_in_memory().unwrap();
     let rt = RuntimeId::parse("reference").unwrap();
+    let my_pid = std::process::id();
     let session = SessionRecord {
         session_id: "surviving-session-1".to_owned(),
         app_id: AppId::parse("notepad-app").unwrap(),
         runtime_id: rt.clone(),
         unit_name: unit_name_for_session("surviving-session-1"),
-        pid: Some(std::process::id()),
+        pid: Some(my_pid),
+        process_start_time: read_proc_start_time(my_pid),
+        boot_id: read_boot_id(),
+        scope_invocation_id: None,
         state: SessionState::Running,
         started_at: Utc::now(),
         ended_at: None,

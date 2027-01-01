@@ -17,7 +17,7 @@ use rill_bridge_api::{
 };
 use rill_bridge_plugin_host::{
     BackoffPolicy, LaunchPolicy, PluginSupervisor, SandboxMode, connect_unix_socket,
-    reattach_active_sessions, sha256_file, spawn_launch_plan,
+    reattach_active_sessions, sha256_file, spawn_launch_plan, stop_session as stop_host_session,
 };
 use rill_bridge_proto::v1::LaunchRequest as ProtoLaunchRequest;
 use rill_bridge_proto::v1::runtime_core_client::RuntimeCoreClient;
@@ -156,7 +156,7 @@ impl BridgeService {
     }
 
     /// Imports, validates, registers, and optionally prepares the runtime environment
-    /// for a portable application.
+    /// for a portable application (single executable **or** complete application directory).
     pub fn import(&self, request: ImportRequest) -> BridgeResult<ApplicationRecord> {
         validate_non_empty_path(&request.source_path)?;
         let source =
@@ -164,16 +164,53 @@ impl BridgeService {
                 path: request.source_path.clone(),
                 reason: format!("cannot resolve source path: {e}"),
             })?;
-        if !source.is_file() {
+
+        let is_dir = source.is_dir();
+        if !is_dir && !source.is_file() {
             return Err(BridgeError::InvalidPath {
                 path: source,
-                reason: "source path is not a regular file".to_owned(),
+                reason: "source path must be a regular file or directory".to_owned(),
             });
         }
 
+        let (inspect_target, exe_rel): (PathBuf, PathBuf) = if is_dir {
+            let rel = match &request.executable_rel {
+                Some(rel) => {
+                    if rel.is_absolute()
+                        || rel
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(BridgeError::InvalidPath {
+                            path: rel.clone(),
+                            reason: "executable relative path must stay inside source directory"
+                                .to_owned(),
+                        });
+                    }
+                    rel.clone()
+                }
+                None => find_single_exe_in_dir(&source)?,
+            };
+            let target = source.join(&rel);
+            if !target.is_file() {
+                return Err(BridgeError::InvalidPath {
+                    path: target,
+                    reason: "specified executable does not exist inside source directory"
+                        .to_owned(),
+                });
+            }
+            (target, rel)
+        } else {
+            let filename = source.file_name().ok_or_else(|| BridgeError::InvalidPath {
+                path: source.clone(),
+                reason: "source path has no filename".to_owned(),
+            })?;
+            (source.clone(), PathBuf::from(filename))
+        };
+
         let app_id = match request.id {
             Some(id) => id,
-            None => AppId::parse(derive_app_id_from_filename(&source))?,
+            None => AppId::parse(derive_app_id_from_filename(&inspect_target))?,
         };
 
         if self.registry.exists(&app_id)? {
@@ -183,20 +220,20 @@ impl BridgeService {
         let (adapter, inspection) = match &request.runtime_id {
             Some(rt_id) => {
                 let adapter = self.runtime(rt_id)?;
-                let report = adapter.inspect(&source)?;
+                let report = adapter.inspect(&inspect_target)?;
                 (adapter, report)
             }
             None => {
                 let adapter = self
                     .runtimes
                     .values()
-                    .find(|r| r.can_inspect(&source))
+                    .find(|r| r.can_inspect(&inspect_target))
                     .ok_or_else(|| BridgeError::UnsupportedExecutable {
-                        path: source.clone(),
+                        path: inspect_target.clone(),
                         reason: "no registered runtime recognizes this executable format"
                             .to_owned(),
                     })?;
-                let report = adapter.inspect(&source)?;
+                let report = adapter.inspect(&inspect_target)?;
                 (adapter.clone(), report)
             }
         };
@@ -222,20 +259,20 @@ impl BridgeService {
                     e,
                 )
             })?;
-            let filename = source.file_name().ok_or_else(|| BridgeError::InvalidPath {
-                path: source.clone(),
-                reason: "source path has no filename".to_owned(),
-            })?;
-            let dest = checked_managed_dir.join(filename);
-            fs::copy(&source, &dest).map_err(|e| {
-                BridgeError::io(
-                    format!("copying {} to {}", source.display(), dest.display()),
-                    e,
-                )
-            })?;
-            dest
+            if is_dir {
+                copy_dir_recursive_safe(&source, &source, &checked_managed_dir)?;
+            } else {
+                let dest = checked_managed_dir.join(&exe_rel);
+                fs::copy(&source, &dest).map_err(|e| {
+                    BridgeError::io(
+                        format!("copying {} to {}", source.display(), dest.display()),
+                        e,
+                    )
+                })?;
+            }
+            checked_managed_dir.join(&exe_rel)
         } else {
-            source.clone()
+            inspect_target
         };
 
         let now = Utc::now();
@@ -429,9 +466,33 @@ impl BridgeService {
         self.registry.get_plugin_approval(id)
     }
 
+    /// Lists active host-tracked sessions across all runtimes.
+    pub fn all_active_sessions(&self) -> BridgeResult<Vec<SessionRecord>> {
+        self.registry.list_all_active_sessions()
+    }
+
     /// Lists active host-tracked sessions for a plugin runtime.
     pub fn active_sessions(&self, runtime_id: &RuntimeId) -> BridgeResult<Vec<SessionRecord>> {
         self.registry.list_active_sessions_for_runtime(runtime_id)
+    }
+
+    /// Stops a host-tracked session after verifying its boot_id, process_start_time, and
+    /// scope InvocationID, and updates its persisted state in SQLite.
+    pub fn stop_session(&self, session_id: &str, force: bool) -> BridgeResult<bool> {
+        let session =
+            self.registry
+                .get_session(session_id)?
+                .ok_or_else(|| BridgeError::Internal {
+                    message: format!("session '{session_id}' was not found"),
+                })?;
+        let stopped = stop_host_session(&session, force)?;
+        self.registry.update_session_state(
+            session_id,
+            rill_bridge_api::SessionState::Stopped,
+            Some(Utc::now()),
+            None,
+        )?;
+        Ok(stopped)
     }
 
     /// Persists a host-owned session record into SQLite.
@@ -460,7 +521,9 @@ impl BridgeService {
         session_id: &str,
         app_id: &AppId,
         executable_path: &Path,
+        managed_app_dir: Option<&Path>,
         args: &[String],
+        extra_env: BTreeMap<String, String>,
         approved_runners: std::collections::BTreeSet<PathBuf>,
         use_systemd_scope: bool,
         sandbox_mode: SandboxMode,
@@ -485,7 +548,7 @@ impl BridgeService {
                     id: runtime_id.clone(),
                     reason: e,
                 })?;
-        // Ensure per-app prefix exists BEFORE calling the plugin or spawning bwrap.
+        // Ensure per-app writable user data / prefix exists BEFORE calling the plugin or spawning bwrap.
         let host_prefix_dir = self.paths.runtime_root(&runtime_id).join(app_id.as_str());
         fs::create_dir_all(&host_prefix_dir).map_err(|e| {
             BridgeError::io(
@@ -497,6 +560,11 @@ impl BridgeService {
             )
         })?;
 
+        let working_dir = executable_path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
         let mut client = RuntimeCoreClient::new(channel);
         let resp = client
             .launch(ProtoLaunchRequest {
@@ -505,8 +573,8 @@ impl BridgeService {
                 executable_path: executable_path.to_string_lossy().into_owned(),
                 runtime_env_path: host_prefix_dir.to_string_lossy().into_owned(),
                 args: args.to_vec(),
-                env: Default::default(),
-                working_dir: String::new(),
+                env: extra_env.into_iter().collect(),
+                working_dir,
                 deadline_unix_ms: 0,
             })
             .await
@@ -522,17 +590,28 @@ impl BridgeService {
         })?;
 
         // Validate plugin-supplied mounts strictly against Rill-managed roots ONLY.
-        // Never add the .exe's parent folder here (otherwise an exe in $HOME would let
-        // a plugin request ~/.ssh read-write).
         let policy = LaunchPolicy::new(
             approved_runners,
             approved_permissions,
             vec![self.paths.apps_dir.clone(), self.paths.runtimes_dir.clone()],
         );
 
-        // Append host-controlled mounts AFTER plugin validation.
+        // Append host-controlled mounts AFTER plugin validation:
+        // - Installed app directory (read-only) so DLLs, resources, and configs are visible
+        //   while remaining strictly separated from writable user data.
+        // - Single executable (read-only) when launching outside a managed directory.
+        // - Per-app writable user data / prefix directory (read-write).
         let mut host_mounts = Vec::new();
-        if executable_path.is_absolute() {
+        if let Some(app_dir) = managed_app_dir
+            && app_dir.is_dir()
+        {
+            let dir_str = app_dir.to_string_lossy().into_owned();
+            host_mounts.push(rill_bridge_proto::v1::LaunchPlanMount {
+                host_path: dir_str.clone(),
+                target_path: dir_str,
+                read_only: true,
+            });
+        } else if executable_path.is_absolute() {
             let exe_str = executable_path.to_string_lossy().into_owned();
             host_mounts.push(rill_bridge_proto::v1::LaunchPlanMount {
                 host_path: exe_str.clone(),
@@ -564,6 +643,7 @@ impl BridgeService {
             sandbox_mode,
         )?;
         self.registry.upsert_session(&session)?;
+        let _ = self.registry.update_last_launched(app_id, Utc::now());
         Ok(session)
     }
 
@@ -581,6 +661,81 @@ impl BridgeService {
                 reason: e,
             })
     }
+}
+
+/// Finds a single `.exe` file in the top level of `dir` when `--exe` is omitted.
+fn find_single_exe_in_dir(dir: &Path) -> BridgeResult<PathBuf> {
+    let mut candidates = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|e| BridgeError::io(format!("reading source directory {}", dir.display()), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            BridgeError::io(format!("iterating source directory {}", dir.display()), e)
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            && let Some(name) = path.file_name()
+        {
+            candidates.push(PathBuf::from(name));
+        }
+    }
+    match candidates.len() {
+        1 => Ok(candidates.remove(0)),
+        0 => Err(BridgeError::InvalidPath {
+            path: dir.to_path_buf(),
+            reason: "no top-level .exe found in directory; specify --exe <relative-path>"
+                .to_owned(),
+        }),
+        _ => Err(BridgeError::InvalidPath {
+            path: dir.to_path_buf(),
+            reason: "multiple top-level .exe files found; specify --exe <relative-path>".to_owned(),
+        }),
+    }
+}
+
+/// Recursively copies a directory tree preserving relative structure and refusing symlinks
+/// that escape `root`.
+fn copy_dir_recursive_safe(root: &Path, current: &Path, dest: &Path) -> BridgeResult<()> {
+    fs::create_dir_all(dest)
+        .map_err(|e| BridgeError::io(format!("creating directory {}", dest.display()), e))?;
+    let entries = fs::read_dir(current)
+        .map_err(|e| BridgeError::io(format!("reading directory {}", current.display()), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            BridgeError::io(format!("iterating directory {}", current.display()), e)
+        })?;
+        let src_path = entry.path();
+        let meta = fs::symlink_metadata(&src_path).map_err(|e| {
+            BridgeError::io(format!("reading metadata for {}", src_path.display()), e)
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(BridgeError::InvalidPath {
+                path: src_path,
+                reason: "refusing to copy symlink during directory import".to_owned(),
+            });
+        }
+        let target_path = dest.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive_safe(root, &src_path, &target_path)?;
+        } else if meta.is_file() {
+            fs::copy(&src_path, &target_path).map_err(|e| {
+                BridgeError::io(
+                    format!(
+                        "copying {} to {}",
+                        src_path.display(),
+                        target_path.display()
+                    ),
+                    e,
+                )
+            })?;
+        }
+    }
+    let _ = root;
+    Ok(())
 }
 
 #[cfg(test)]

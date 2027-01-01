@@ -82,6 +82,123 @@ pub fn is_pid_alive_verified(pid: u32, expected_start_time: Option<u64>) -> bool
     }
 }
 
+/// Reads the Linux kernel boot ID (`/proc/sys/kernel/random/boot_id`).
+pub fn read_boot_id() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads the transient systemd user scope `InvocationID` via `systemctl --user show`.
+pub fn read_scope_invocation_id(unit_name: &str) -> Option<String> {
+    let output = Command::new("systemctl")
+        .args(["--user", "show", "-p", "InvocationID", "--value", unit_name])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!val.is_empty() && val.chars().any(|c| c != '0')).then_some(val)
+}
+
+/// Verifies a session is the **exact** same live process/scope instance recorded at launch.
+///
+/// Checks in order:
+/// 1. Boot identity (`boot_id` matches current kernel boot)
+/// 2. PID + kernel process start time (`/proc/<pid>/stat` field 22)
+/// 3. systemd scope `InvocationID` (when recorded)
+///
+/// Never relies solely on bare PID existence.
+pub fn verify_session_identity(session: &SessionRecord) -> Result<(), String> {
+    if let Some(expected_boot) = &session.boot_id {
+        let current_boot =
+            read_boot_id().ok_or_else(|| "cannot read current kernel boot_id".to_owned())?;
+        if &current_boot != expected_boot {
+            return Err(format!(
+                "boot_id mismatch (session recorded under {expected_boot}, current boot is {current_boot})"
+            ));
+        }
+    }
+
+    let pid = session
+        .pid
+        .ok_or_else(|| "session has no recorded PID".to_owned())?;
+    if session.process_start_time.is_none() && session.scope_invocation_id.is_none() {
+        return Err(
+            "session lacks both process_start_time and scope_invocation_id; refusing PID-only match"
+                .to_owned(),
+        );
+    }
+
+    if let Some(expected_start) = session.process_start_time {
+        let actual_start =
+            read_proc_start_time(pid).ok_or_else(|| format!("pid {pid} is not alive"))?;
+        if actual_start != expected_start {
+            return Err(format!(
+                "pid {pid} start_time mismatch (expected {expected_start}, got {actual_start}); PID was reused"
+            ));
+        }
+    }
+
+    if let Some(expected_inv) = &session.scope_invocation_id {
+        let actual_inv = read_scope_invocation_id(&session.unit_name)
+            .ok_or_else(|| format!("systemd scope '{}' is not active", session.unit_name))?;
+        if &actual_inv != expected_inv {
+            return Err(format!(
+                "scope '{}' InvocationID mismatch (expected {expected_inv}, got {actual_inv})",
+                session.unit_name
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Stops a host-tracked session **only** after verifying its identity.
+/// Returns `Ok(true)` if a live process/scope was signaled or stopped, `Ok(false)` if already gone.
+pub fn stop_session(session: &SessionRecord, force: bool) -> BridgeResult<bool> {
+    if let Err(reason) = verify_session_identity(session) {
+        tracing::warn!(session_id = %session.session_id, reason = %reason, "refusing to signal unverified/stale session");
+        return Ok(false);
+    }
+
+    if session.scope_invocation_id.is_some() {
+        let mut args = vec!["--user".to_owned()];
+        if force {
+            args.extend(["kill".to_owned(), "-s".to_owned(), "SIGKILL".to_owned()]);
+        } else {
+            args.push("stop".to_owned());
+        }
+        args.push(session.unit_name.clone());
+        let status = Command::new("systemctl")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| BridgeError::io("invoking systemctl --user to stop session scope", e))?;
+        return Ok(status.success());
+    }
+
+    if let Some(pid) = session.pid {
+        let sig = if force { "-KILL" } else { "-TERM" };
+        let status = Command::new("kill")
+            .args([sig, &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| BridgeError::io("sending signal to session PID", e))?;
+        return Ok(status.success());
+    }
+
+    Ok(false)
+}
+
 /// Backwards-compatible wrapper checking whether `pid` exists in `/proc`.
 pub fn is_pid_alive(pid: u32) -> bool {
     read_proc_start_time(pid).is_some()
@@ -296,6 +413,13 @@ pub fn spawn_launch_plan(
     }
 
     let pid = child.id();
+    let process_start_time = read_proc_start_time(pid);
+    let boot_id = read_boot_id();
+    let scope_invocation_id = if use_systemd_scope {
+        read_scope_invocation_id(&unit_name)
+    } else {
+        None
+    };
     std::mem::forget(child);
 
     Ok(SessionRecord {
@@ -304,6 +428,9 @@ pub fn spawn_launch_plan(
         runtime_id: runtime_id.clone(),
         unit_name,
         pid: Some(pid),
+        process_start_time,
+        boot_id,
+        scope_invocation_id,
         state: SessionState::Running,
         started_at: Utc::now(),
         ended_at: None,
@@ -329,15 +456,13 @@ pub async fn reattach_active_sessions(
     let mut outcomes = Vec::with_capacity(sessions.len());
 
     for session in sessions {
-        // The host runs outside the plugin's `--unshare-pid` namespace, so PID liveness
-        // must be verified here rather than inside the sandboxed plugin.
-        if let Some(pid) = session.pid
-            && !is_pid_alive(pid)
-        {
+        // The host runs outside the plugin's `--unshare-pid` namespace and verifies
+        // full session identity (boot_id + process_start_time + scope InvocationID).
+        if let Err(reason) = verify_session_identity(session) {
             outcomes.push(ReattachOutcome {
                 session_id: session.session_id.clone(),
                 attached: false,
-                message: format!("host check: pid {pid} is not alive; cannot reattach"),
+                message: format!("host identity check failed: {reason}"),
             });
             continue;
         }

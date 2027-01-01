@@ -336,10 +336,13 @@ pub struct ApplicationRecord {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// Request to inspect and register a portable application.
+/// Request to inspect and register a portable application (single executable or directory).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportRequest {
     pub source_path: PathBuf,
+    /// Relative path to the entry executable when `source_path` is a directory.
+    #[serde(default)]
+    pub executable_rel: Option<PathBuf>,
     pub id: Option<AppId>,
     pub name: Option<String>,
     pub version: Option<String>,
@@ -352,6 +355,7 @@ impl ImportRequest {
     pub fn new(source_path: impl Into<PathBuf>, id: AppId) -> Self {
         Self {
             source_path: source_path.into(),
+            executable_rel: None,
             id: Some(id),
             name: None,
             version: None,

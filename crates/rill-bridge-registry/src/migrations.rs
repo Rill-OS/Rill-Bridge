@@ -77,6 +77,15 @@ CREATE TABLE IF NOT EXISTS plugin_approvals (
 );
 "#,
     },
+    Migration {
+        version: 3,
+        name: "session_identity_verification_fields",
+        sql: r#"
+ALTER TABLE sessions ADD COLUMN process_start_time INTEGER;
+ALTER TABLE sessions ADD COLUMN boot_id TEXT;
+ALTER TABLE sessions ADD COLUMN scope_invocation_id TEXT;
+"#,
+    },
 ];
 
 /// Applies all pending schema migrations in version order inside transactions.

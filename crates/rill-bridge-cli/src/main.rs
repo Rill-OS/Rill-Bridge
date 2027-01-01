@@ -6,8 +6,7 @@ use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
 use rill_bridge_api::{
-    AppId, BridgeError, BridgeResult, CheckStatus, ImportRequest, LaunchOptions, RemoveOptions,
-    RuntimeId,
+    AppId, BridgeError, BridgeResult, CheckStatus, ImportRequest, RemoveOptions, RuntimeId,
 };
 use rill_bridge_core::{BridgeConfig, BridgeService};
 
@@ -52,10 +51,14 @@ enum Commands {
         path: PathBuf,
     },
 
-    /// Import and register a portable application
+    /// Import and register a portable application (single executable or directory)
     Import {
-        /// Path to the portable executable
+        /// Path to the portable executable or application directory
         path: PathBuf,
+
+        /// Relative path to the entry executable when importing a directory
+        #[arg(long)]
+        exe: Option<PathBuf>,
 
         /// Unique application identifier (e.g. my-app)
         #[arg(long)]
@@ -91,22 +94,52 @@ enum Commands {
         id: String,
     },
 
-    /// Launch a registered application
+    /// Launch a registered application through the canonical plugin-host pipeline
     Launch {
         /// Registered application identifier
         id: String,
 
-        /// Capture stdout/stderr (especially useful with --json)
+        /// Path to the runtime plugin manifest (plugin.toml)
         #[arg(long)]
-        capture: bool,
+        manifest: PathBuf,
 
-        /// Optional working directory override
+        /// Plugin root directory containing the relative entrypoint
         #[arg(long)]
-        cwd: Option<PathBuf>,
+        plugin_dir: PathBuf,
+
+        /// Explicitly approved runner executable(s) allowed in the plugin's LaunchPlan
+        #[arg(long = "allow-runner")]
+        allow_runners: Vec<PathBuf>,
+
+        /// Optional session identifier (auto-generated if omitted)
+        #[arg(long)]
+        session_id: Option<String>,
+
+        /// Explicitly suppress Wine Mono/Gecko first-run download prompts
+        #[arg(long)]
+        disable_mono_gecko: bool,
+
+        /// Opt out of systemd-run --user --scope isolation
+        #[arg(long)]
+        no_scope: bool,
+
+        /// Opt out of bubblewrap sandbox wrapping for both plugin and app
+        #[arg(long)]
+        no_sandbox: bool,
 
         /// Extra arguments forwarded to the application
         #[arg(last = true)]
         args: Vec<String>,
+    },
+
+    /// Stop a running host-tracked session (verifies boot_id, start_time, and scope InvocationID)
+    Stop {
+        /// Session identifier reported by `launch` or `sessions`
+        session_id: String,
+
+        /// Force kill (SIGKILL) instead of graceful stop (SIGTERM / systemctl stop)
+        #[arg(long)]
+        force: bool,
     },
 
     /// Unregister an application and optionally purge Rill-managed data
@@ -125,10 +158,10 @@ enum Commands {
         action: PluginCommands,
     },
 
-    /// List active host-tracked sessions for a runtime plugin
+    /// List active host-tracked sessions (optionally filtered by runtime)
     Sessions {
-        /// Runtime plugin identifier (e.g. reference, wine)
-        runtime: String,
+        /// Optional runtime plugin identifier (e.g. reference, wine)
+        runtime: Option<String>,
     },
 }
 
@@ -416,6 +449,7 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
 
         Commands::Import {
             path,
+            exe,
             id,
             name,
             app_version,
@@ -427,6 +461,7 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
             let runtime_id = runtime.as_deref().map(RuntimeId::parse).transpose()?;
             let req = ImportRequest {
                 source_path: path.clone(),
+                executable_rel: exe.clone(),
                 id: Some(app_id),
                 name: name.clone(),
                 version: app_version.clone(),
@@ -512,24 +547,89 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
 
         Commands::Launch {
             id,
-            capture,
-            cwd,
+            manifest,
+            plugin_dir,
+            allow_runners,
+            session_id,
+            disable_mono_gecko,
+            no_scope,
+            no_sandbox,
             args,
         } => {
             let app_id = AppId::parse(id)?;
-            let options = LaunchOptions {
-                args: args.clone(),
-                env: Default::default(),
-                working_dir: cwd.clone(),
-                capture_output: *capture || cli.json,
+            let app = service.info(&app_id)?;
+            let sid = session_id.clone().unwrap_or_else(|| {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                format!("{app_id}-{ts}")
+            });
+            let mut extra_env = std::collections::BTreeMap::new();
+            if *disable_mono_gecko {
+                extra_env.insert("WINEDLLOVERRIDES".to_owned(), "mscoree,mshtml=".to_owned());
+            }
+            let sandbox_mode = if *no_sandbox {
+                rill_bridge_plugin_host::SandboxMode::Disabled
+            } else {
+                rill_bridge_plugin_host::SandboxMode::Required
             };
-            let result = service.launch(&app_id, &options)?;
+            let policy = rill_bridge_plugin_host::BackoffPolicy {
+                sandbox_mode,
+                ..Default::default()
+            };
+            let approved_runners: std::collections::BTreeSet<PathBuf> =
+                allow_runners.iter().cloned().collect();
+            let managed_app_dir = (app.managed_dir.is_dir()
+                && app.executable_path.starts_with(&app.managed_dir))
+            .then_some(app.managed_dir.as_path());
+            let supervisor = service.plugin_supervisor(policy)?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| BridgeError::Internal {
+                    message: format!("failed to start Tokio runtime: {e}"),
+                })?;
+            let session = rt.block_on(service.launch_via_plugin(
+                &supervisor,
+                manifest,
+                plugin_dir,
+                &sid,
+                &app_id,
+                &app.executable_path,
+                managed_app_dir,
+                args,
+                extra_env,
+                approved_runners,
+                !*no_scope,
+                sandbox_mode,
+            ))?;
             if cli.json {
-                print_json(&result)?;
-            } else if let Some(stdout) = &result.stdout
-                && !stdout.is_empty()
-            {
-                print!("{stdout}");
+                print_json(&session)?;
+            } else {
+                println!(
+                    "Launched '{}' via plugin '{}' (session={}, pid={:?}, unit={})",
+                    session.app_id,
+                    session.runtime_id,
+                    session.session_id,
+                    session.pid,
+                    session.unit_name
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Stop { session_id, force } => {
+            let stopped = service.stop_session(session_id, *force)?;
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "session_id": session_id,
+                    "stopped": stopped,
+                }))?;
+            } else if stopped {
+                println!("Stopped session '{session_id}'.");
+            } else {
+                println!("Session '{session_id}' was already stopped or failed identity check.");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -653,7 +753,9 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
                     session_id,
                     &app_id,
                     executable,
+                    None,
                     args,
+                    Default::default(),
                     approved_runners,
                     !*no_scope,
                     sandbox_mode,
@@ -727,17 +829,22 @@ fn run(cli: Cli) -> BridgeResult<ExitCode> {
         },
 
         Commands::Sessions { runtime } => {
-            let rt_id = RuntimeId::parse(runtime)?;
-            let sessions = service.active_sessions(&rt_id)?;
+            let sessions = match runtime {
+                Some(rt) => {
+                    let rt_id = RuntimeId::parse(rt)?;
+                    service.active_sessions(&rt_id)?
+                }
+                None => service.all_active_sessions()?,
+            };
             if cli.json {
                 print_json(&sessions)?;
             } else if sessions.is_empty() {
-                println!("No active sessions for runtime '{rt_id}'.");
+                println!("No active sessions.");
             } else {
                 for s in sessions {
                     println!(
-                        "{}  app={}  pid={:?}  state={:?}  unit={}",
-                        s.session_id, s.app_id, s.pid, s.state, s.unit_name
+                        "{}  runtime={}  app={}  pid={:?}  state={:?}  unit={}",
+                        s.session_id, s.runtime_id, s.app_id, s.pid, s.state, s.unit_name
                     );
                 }
             }

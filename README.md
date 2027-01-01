@@ -1,107 +1,101 @@
 # Rill Bridge
 
-Rill Bridge is the universal application runtime management infrastructure for **Rill OS** (a Rust-first, Arch Linux-based operating system targeting seamless Windows, Linux, Android, and macOS application compatibility).
+Rill Bridge is the universal application runtime management infrastructure for **Rill OS** (a Rust-first, Arch Linux-based operating system targeting Windows, Linux, Android, and macOS application compatibility).
 
-This repository provides the core Rust libraries, persistent application registry, Wine runtime adapter, and `rill-bridge` developer CLI. The user-facing package manager (`rill-pkg`) lives in a separate repository.
+This repository provides the core Rust libraries, persistent SQLite registry, gRPC-over-UDS plugin host, Wine plugin and adapter, conformance suite, and `rill-bridge` developer CLI. The user-facing package manager (`rill-pkg`) lives in a separate repository.
+
+> **Status:** Early development / integration milestone. Do not treat this repository as production-ready yet; see [Remaining Limitations](#remaining-limitations) below.
 
 ## Workspace Crates
 
-- **`rill-bridge-api`**: Shared strongly-typed models, extensible `RuntimeAdapter` trait, `plugin.toml` manifest schema, split capability traits, XDG directory layout, managed-root safety checks, and structured `BridgeError`.
-- **`rill-bridge-proto`**: Public gRPC/Protobuf contracts (`proto/rill/bridge/v1/` and `v2/`) over Unix domain sockets with protocol version negotiation (`[v1, v2]`).
-- **`rill-bridge-plugin-host`**: Lazy plugin supervisor (health checks, exponential backoff, circuit breaker), non-blocking async job manager (progress/log streaming, cancellation, deadlines), `systemd-run --user --scope` + `Reattach` session helpers, SHA-256 trust gate, and `bwrap` sandbox builder.
-- **`rill-bridge-conformance`**: Reusable plugin conformance test suite and minimal `v1` reference plugin (`rill-plugin-reference`).
-- **`rill-bridge-core`**: Runtime orchestration and application lifecycle management (`BridgeService`), structured for both the CLI and a future per-user daemon/IPC service.
-- **`rill-bridge-registry`**: Persistent SQLite registry (`rusqlite` bundled) with versioned transactional schema migrations (`applications`, `sessions`, `jobs`, `plugin_approvals`).
-- **`rill-bridge-wine`**: Windows runtime adapter using a configurable system Wine runner, real PE32/PE32+ header inspection, per-application Wine prefixes, and diagnostics.
-- **`rill-bridge-cli`**: Developer CLI binary (`rill-bridge`) with machine-readable `--json` output and structured logging to `stderr`.
+- **`rill-bridge-api`**: Shared strongly-typed models (`AppId`, `RuntimeId`, `ApplicationRecord`, `ImportRequest`, `SessionRecord`), `plugin.toml` manifest schema, split capability traits, XDG directory layout, managed-root safety checks, and structured `BridgeError`.
+- **`rill-bridge-proto`**: Public gRPC/Protobuf contract (`proto/rill/bridge/v1/bridge.proto`) with declarative `LaunchPlan` messages and protocol version negotiation.
+- **`rill-bridge-plugin-host`**: Lazy `PluginSupervisor` (SHA-256 + permission trust gate, per-plugin `0700` socket dirs, drained stderr, `bwrap` sandboxing, health checks, exponential backoff, circuit breaker), non-blocking `JobManager`, `LaunchPlan` validation policy, host-side app `bwrap` + `systemd-run --user --scope` launcher, and session identity verification (`boot_id` + `process_start_time` + `InvocationID`).
+- **`rill-bridge-registry`**: Persistent SQLite registry (`rusqlite` bundled, WAL mode) with versioned transactional migrations v1–v3 (`applications`, `sessions` with identity columns, `jobs`, `plugin_approvals`).
+- **`rill-bridge-wine`**: Windows PE32/PE32+ header inspection (`pe.rs`), safe Wine runner detection (`detect.rs`), configurable runner path (`WineConfig` / `RILL_BRIDGE_WINE_RUNNER`), and diagnostics.
+- **`rill-plugin-wine`**: Out-of-process gRPC-over-UDS Wine runtime plugin returning declarative `LaunchPlan`s and PE inspection reports.
+- **`rill-bridge-core`**: Orchestration layer (`BridgeService`) uniting directory/file imports, SQLite registry, and the canonical plugin-based launch/stop/reattach pipeline.
+- **`rill-bridge-cli`**: Developer CLI (`rill-bridge`) exposing the full lifecycle with `--json` output on `stdout` and `tracing` logs on `stderr`.
+- **`rill-bridge-conformance`**: Reusable gRPC-over-UDS conformance suite and minimal reference plugin (`rill-plugin-reference`).
+
+## Canonical Application Lifecycle
+
+Both `rill-bridge launch <app-id>` and `rill-bridge plugin launch ...` run through the exact same host-enforced pathway (`BridgeService::launch_via_plugin`):
+
+1. Validate `plugin.toml` without executing the plugin.
+2. Verify the plugin binary's SHA-256 digest and approved permissions from SQLite (fail closed).
+3. Spawn the plugin inside its own `bwrap` sandbox (default `SandboxMode::Required`) with a dedicated per-plugin `0700` socket directory and drained `stderr`.
+4. Perform gRPC `Handshake` and request a declarative `LaunchPlan` (the plugin never spawns the app directly).
+5. Validate plugin-supplied `command` (exact allowlist), environment (scrubbed host env + loader/Wine hijack denylist), permissions, and mounts (managed roots only, `target_path` must equal `host_path`).
+6. Attach host-controlled mounts after validation:
+   - Installed app directory (`<apps_dir>/<id>/`) mounted **read-only** (keeps DLLs, resources, and configs separate from writable user data).
+   - Per-app writable data / Wine prefix (`<runtimes_dir>/<runtime>/<id>/`) mounted **read-write**.
+7. Launch the app inside its own `bwrap` sandbox and `systemd-run --user --scope` (stripping `DBUS_SESSION_BUS_ADDRESS` inside the sandbox), logging stderr to `state_dir/logs/<session_id>.log` and probing for early exit.
+8. Record session identity (`pid`, kernel `process_start_time`, `boot_id`, and systemd scope `InvocationID`) in SQLite for verified `sessions`, `stop`, and `reattach`.
+
+Wine Mono/Gecko download suppression (`WINEDLLOVERRIDES=mscoree,mshtml=`) is **opt-in** via `--disable-mono-gecko` rather than globally enforced.
 
 ## Important Security Note
 
-Per-application Wine prefixes provide **configuration separation**, **not** security isolation or sandboxing. Do not treat a Wine prefix as a security boundary.
+Per-application Wine prefixes provide **configuration separation**, **not** security isolation. Process isolation for plugins and launched apps is provided by `bwrap` (enabled by default unless opted out with `--no-sandbox`) and `systemd-run --user --scope` (enabled by default unless opted out with `--no-scope`).
 
-## Implemented Features (Milestone 1)
+## Build & Test
 
-- Extensible `RuntimeAdapter` contract ready for future Wine, native Linux, Flatpak, Android, Darling, and Windows VM backends.
-- XDG-compliant per-user directory layout (`XDG_DATA_HOME/rill-bridge`, `XDG_CONFIG_HOME/rill-bridge`, `XDG_STATE_HOME/rill-bridge`, `XDG_CACHE_HOME/rill-bridge`).
-- SQLite registry with schema migrations, duplicate ID prevention, `AppId`/`RuntimeId` validation, and timestamps.
-- Safe managed-directory deletion checks that refuse paths outside Rill-managed roots and refuse symlink escapes.
-- Real PE32/PE32+ executable header inspection (DOS `MZ`, `PE\0\0`, COFF machine/flags, optional header magic, subsystem, entry point RVA).
-- Configurable Wine runner path via `--wine-runner` or `RILL_BRIDGE_WINE_RUNNER` (enabling future drop-in migration to Rill Wine).
-- Actionable errors when Wine is missing — Rill Bridge never downloads or installs Wine automatically and never requires root.
-- Structured logging via `tracing` (controlled via `RUST_LOG`).
-- GitHub Actions workflow for formatting, Clippy, build, and tests.
-
-## Build Instructions
-
-Requires a recent Rust toolchain (`rustc` / `cargo`, edition 2024).
-
-```bash
-cargo build --workspace
-```
-
-To run checks:
+Requires a recent Rust toolchain (`edition = "2024"`), `protobuf-compiler` (`protoc`), and `bwrap` / `systemd-run` for sandboxed launches.
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace
 cargo test --workspace
 ```
 
-## CLI Usage
+## Full CLI Lifecycle
 
 ```bash
-# Check environment, SQLite registry, and Wine availability
+# Health check and runtime listing
 rill-bridge doctor
-
-# List runtime backends (optionally with capability matrix)
-rill-bridge runtimes
 rill-bridge runtimes --capabilities
 
-# Inspect an executable using actual binary headers
-rill-bridge inspect ./application.exe
+# Inspect an executable using actual PE headers
+rill-bridge inspect ./app-dir/app.exe
 
-# Import a portable Windows executable into Rill-managed storage
-rill-bridge import ./application.exe --id my-app
+# Import a single executable OR a complete directory (preserves relative structure)
+rill-bridge import ./app-dir --exe app.exe --id my-app --skip-env
 
-# Optional flags: --name "My App", --app-version 1.0, --no-copy, --skip-env
-
-# List registered applications
+# List and inspect registered applications
 rill-bridge list
-
-# View detailed record for an application
 rill-bridge info my-app
 
-# Launch an application (arguments after `--` are forwarded)
-rill-bridge launch my-app
-rill-bridge launch my-app -- --flag value
+# Approve a plugin binary (stores SHA-256 and requested permissions in SQLite)
+rill-bridge plugin approve /path/to/plugin.toml --plugin-dir /path/to/plugin-dir
 
-# Unregister an application (optionally delete managed copy and Wine prefix)
-rill-bridge remove my-app
+# Launch via the canonical plugin pipeline (bwrap + systemd scope enabled by default)
+rill-bridge launch my-app \
+  --manifest /path/to/plugin.toml \
+  --plugin-dir /path/to/plugin-dir \
+  --allow-runner /usr/bin/wine \
+  --disable-mono-gecko
+
+# List active sessions (all runtimes or filtered)
+rill-bridge sessions
+rill-bridge sessions wine
+
+# Reattach surviving host-tracked sessions after plugin restart
+rill-bridge plugin reattach /path/to/plugin.toml --plugin-dir /path/to/plugin-dir
+
+# Stop a session (verifies boot_id, process_start_time, and scope InvocationID)
+rill-bridge stop <session-id>
+rill-bridge stop <session-id> --force
+
+# Unregister an application (and optionally remove managed files + prefix)
 rill-bridge remove my-app --purge-data
 ```
 
-Add `--json` to any command for machine-readable JSON output on `stdout` (logs go to `stderr`).
+## Remaining Limitations
 
-### Environment Overrides
-
-- `RILL_BRIDGE_DATA_DIR` / `--data-dir <PATH>`: Override the base data directory.
-- `RILL_BRIDGE_WINE_RUNNER` / `--wine-runner <PATH>`: Select a custom Wine executable (e.g. a future Rill Wine build).
-- `RUST_LOG`: Control structured logging verbosity (default: `warn`).
-
-## Testing & Fixtures
-
-Minimal original PE32/PE32+ fixtures live under `crates/rill-bridge-wine/tests/fixtures/` for real header parsing verification without bundling third-party Windows binaries.
-
-Tests that require a host Wine installation are marked with `#[ignore = "requires Wine installed on host"]`. On systems with Wine installed, run them with:
-
-```bash
-cargo test --workspace -- --ignored
-```
-
-## Current Limitations & Out of Scope
-
-- Wine is the only implemented runtime adapter in Milestone 1.
-- MSI and complex EXE installer automation are not implemented.
-- No graphical UI, background daemon, or IPC service yet.
-- The committed minimal PE fixtures contain valid PE/COFF headers for parser/inspection tests only; they are not runnable GUI/console programs under Wine (a full runnable fixture requires a Windows cross-compiler such as `x86_64-w64-mingw32-gcc`).
-- No Android, macOS/Darling, native Linux, Flatpak, or VM backends yet.
+- **Per-user daemon not implemented yet**: The CLI starts and stops supervised plugins per invocation; there is no long-running `rill-bridged` daemon yet.
+- **No automatic plugin discovery registry**: `launch` still accepts explicit `--manifest`, `--plugin-dir`, and `--allow-runner` flags.
+- **In-process `WineRuntime` still used for `inspect`/`import` metadata**: App launching goes through `rill-plugin-wine` and `BridgeService::launch_via_plugin`, while legacy `BridgeService::launch` remains in the library crate only for in-process mock-runtime unit tests.
+- **Third-party multi-file GUI apps**: Verified on this host with Wine's built-in `notepad.exe` and multi-file directory import/launch tests (including companion DLLs/configs), but complex third-party Windows applications with custom installers, DirectX/DXVK, or anti-cheat have not been verified.
+- **Out of scope**: GUI frontend, `rill-pkg`, MSI/EXE installer automation, Android/macOS/VM backends, GPU drivers, and ISO tooling.

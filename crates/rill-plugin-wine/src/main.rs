@@ -125,9 +125,8 @@ impl RuntimeCore for WinePlugin {
         }
         env.entry("WINEDEBUG".to_owned())
             .or_insert_with(|| "-all".to_owned());
-        // Avoid blocking on Mono/Gecko download prompts when running without network.
-        env.entry("WINEDLLOVERRIDES".to_owned())
-            .or_insert_with(|| "mscoree,mshtml=".to_owned());
+        // Mono/Gecko suppression is intentionally opt-in via caller env (WINEDLLOVERRIDES)
+        // rather than globally forced by the plugin.
 
         let mut args = vec![req.executable_path.clone()];
         args.extend(req.args);
