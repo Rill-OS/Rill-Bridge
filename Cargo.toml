@@ -7,6 +7,7 @@ members = [
     "crates/rill-bridge-wine",
     "crates/rill-bridge-core",
     "crates/rill-bridge-cli",
+    "crates/rill-bridge-conformance",
 ]
 
 [workspace.package]
@@ -19,19 +20,25 @@ authors = ["Rill OS Contributors"]
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.13"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.20"
 thiserror = "2.0"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tokio-util = "0.7"
 toml = "0.8"
 tonic = { version = "0.12", features = ["transport"] }
 tonic-build = "0.12"
+tower = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 rill-bridge-api = { path = "crates/rill-bridge-api" }
+rill-bridge-proto = { path = "crates/rill-bridge-proto" }
 rill-bridge-registry = { path = "crates/rill-bridge-registry" }
 rill-bridge-wine = { path = "crates/rill-bridge-wine" }
 rill-bridge-core = { path = "crates/rill-bridge-core" }

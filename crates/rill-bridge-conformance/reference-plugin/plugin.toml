@@ -1,0 +1,11 @@
+id = "reference"
+version = "0.1.0"
+display_name = "Rill Reference Plugin"
+description = "Minimal gRPC-over-UDS runtime plugin used by the Rill Bridge conformance suite."
+entrypoint = "bin/rill-plugin-reference"
+capabilities = ["core"]
+permissions = ["systemd_scope"]
+
+[protocol]
+min = 1
+max = 1

@@ -1,0 +1,30 @@
+[package]
+name = "rill-bridge-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Reference gRPC-over-UDS runtime plugin and conformance test harness for Rill Bridge."
+
+[[bin]]
+name = "rill-plugin-reference"
+path = "src/bin/rill-plugin-reference.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+hyper-util.workspace = true
+rill-bridge-proto.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rill-bridge-api.workspace = true
+tempfile.workspace = true
